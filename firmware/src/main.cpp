@@ -54,8 +54,14 @@ static const char* HARDCODED_WIFI_PASSWORD = "";
 
 static const uint16_t TCP_STREAM_PORT   = 5555;
 static const uint16_t UDP_DISCOVER_PORT = 5556;
+static const uint16_t UDP_AUDIO_PORT    = 5557;
 static const char*    BT_DEVICE_NAME    = "FabGL-Streamer";
 static const char*    FW_VERSION        = "2.0.0";
+
+// TV-safe VESA-exact 31.468 kHz / 60 Hz DoubleScan modeline (444 total clocks, 32-bit DMA aligned)
+// HFrontPorch=24, HSync=52, HBackPorch=48 -> moveScreen(dx, 0) works cleanly in BOTH directions.
+static const char* QVGA_SAFE_MODELINE =
+    "\"320x240@60Hz\" 13.972 320 344 396 444 240 245 246 262 -HSync -VSync DoubleScan";
 
 // Protocol v2.0 ('FGL2')
 #define PROTOCOL_MAGIC        0x324C4746UL
@@ -160,8 +166,9 @@ static fabgl::PS2Controller  PS2Controller;
 static Preferences           g_prefs;
 static BluetoothSerial       SerialBT;
 static WiFiUDP               g_udp;
-static SemaphoreHandle_t     g_vga_mutex       = nullptr;
-static SemaphoreHandle_t     g_tx_mutex        = nullptr;
+static SemaphoreHandle_t     g_vga_mutex        = nullptr;
+static SemaphoreHandle_t     g_tx_mutex         = nullptr;
+static SemaphoreHandle_t     g_audio_prod_mutex = nullptr;
 
 // PSRAM buffers (preserves internal SRAM for Wi-Fi / BT / VGA DMA!)
 static uint8_t* g_back_fb     = nullptr;
@@ -198,7 +205,7 @@ static uint8_t  g_rgb222_to_raw[64];
 // Active display & transport state
 static volatile int      g_fb_width         = 320;
 static volatile int      g_fb_height        = 240;
-static volatile int      g_screen_ox        = -12; // Horizontal safe-area centering offset
+static volatile int      g_screen_ox        = 0; // Horizontal safe-area centering offset
 static volatile int      g_screen_oy        = 0;
 static volatile uint8_t  g_transport_mode   = MODE_WIFI;
 static volatile bool     g_osd_enabled      = true;
@@ -232,6 +239,8 @@ static hw_timer_t*      g_audio_hw_timer  = nullptr;
 static volatile uint32_t g_audio_rate      = 0;
 static volatile uint32_t g_audio_isr_ticks = 0;
 static volatile uint32_t g_audio_played    = 0;
+static volatile uint32_t g_audio_underruns = 0;
+static volatile bool     g_audio_was_empty = true;
 static volatile uint8_t  g_dac_min         = 255;
 static volatile uint8_t  g_dac_max         = 0;
 
@@ -269,11 +278,11 @@ static void loadConfig() {
   g_transport_mode = g_prefs.getUChar("mode", MODE_WIFI);
   int w = g_prefs.getInt("width", 320);
   int h = g_prefs.getInt("height", 240);
-  g_screen_ox = g_prefs.getInt("scr_ox", -12);
-  g_screen_oy = g_prefs.getInt("scr_oy", 0);
+  g_screen_ox = g_prefs.getInt("scr_ox2", 0);
+  g_screen_oy = g_prefs.getInt("scr_oy2", 0);
   g_prefs.end();
-  if (g_screen_ox < -24) g_screen_ox = -24;
-  if (g_screen_ox > 24) g_screen_ox = 24;
+  if (g_screen_ox < -32) g_screen_ox = -32;
+  if (g_screen_ox > 16) g_screen_ox = 16;
   if (g_screen_oy < -16) g_screen_oy = -16;
   if (g_screen_oy > 16) g_screen_oy = 16;
 
@@ -311,16 +320,16 @@ static void saveResToNVS(int w, int h) {
 
 static void saveScreenOffsetToNVS(int ox, int oy) {
   g_prefs.begin("fgl_cfg", false);
-  g_prefs.putInt("scr_ox", ox);
-  g_prefs.putInt("scr_oy", oy);
+  g_prefs.putInt("scr_ox2", ox);
+  g_prefs.putInt("scr_oy2", oy);
   g_prefs.end();
 }
 
 static void shiftScreen(int dx, int dy) {
   int new_ox = g_screen_ox + dx;
   int new_oy = g_screen_oy + dy;
-  if (new_ox < -24) new_ox = -24;
-  if (new_ox > 24) new_ox = 24;
+  if (new_ox < -32) new_ox = -32;
+  if (new_ox > 16) new_ox = 16;
   if (new_oy < -16) new_oy = -16;
   if (new_oy > 16) new_oy = 16;
   int adx = new_ox - g_screen_ox;
@@ -364,9 +373,14 @@ void IRAM_ATTR onAudioTimerISR() {
     g_audio_tail = t;
     g_last_dac_val = out_val;
     g_audio_played++;
+    g_audio_was_empty = false;
     if (out_val < g_dac_min) g_dac_min = out_val;
     if (out_val > g_dac_max) g_dac_max = out_val;
   } else {
+    if (g_is_streaming && !g_audio_was_empty) {
+      g_audio_underruns++;
+      g_audio_was_empty = true;
+    }
     // Click-free smooth ramp to midpoint 128 on underrun
     uint8_t prev = g_last_dac_val;
     if (prev > 128) prev--;
@@ -382,6 +396,9 @@ static void initAudioBuffer(uint32_t preferred_bytes) {
   g_audio_buf = (uint8_t*)heap_caps_malloc(preferred_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (g_audio_buf) {
     g_audio_buf_size = preferred_bytes;
+  } else if (preferred_bytes > 24576 &&
+             (g_audio_buf = (uint8_t*)heap_caps_malloc(24576, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr) {
+    g_audio_buf_size = 24576;
   } else {
     uint32_t fallback = 12288;
     g_audio_buf = (uint8_t*)heap_caps_malloc(fallback, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -452,13 +469,16 @@ static inline void pushAudioSample(uint8_t s) {
 
 static void pushAudioPCM8(const uint8_t* data, size_t len) {
   if (!g_audio_buf || len == 0) return;
+  if (g_audio_prod_mutex) xSemaphoreTake(g_audio_prod_mutex, portMAX_DELAY);
   for (size_t i = 0; i < len; ++i) {
     pushAudioSample(data[i]);
   }
+  if (g_audio_prod_mutex) xSemaphoreGive(g_audio_prod_mutex);
 }
 
 static void decodeAndPushADPCM(const uint8_t* payload, size_t len, uint16_t sample_count) {
   if (len < 4 || sample_count == 0 || !g_audio_buf) return;
+  if (g_audio_prod_mutex) xSemaphoreTake(g_audio_prod_mutex, portMAX_DELAY);
   int32_t predictor = (int16_t)(payload[0] | (payload[1] << 8));
   int8_t  index     = (int8_t)payload[2];
   if (index < 0) index = 0;
@@ -490,6 +510,7 @@ static void decodeAndPushADPCM(const uint8_t* payload, size_t len, uint16_t samp
       produced++;
     }
   }
+  if (g_audio_prod_mutex) xSemaphoreGive(g_audio_prod_mutex);
 }
 
 // -----------------------------------------------------------------------------
@@ -515,7 +536,7 @@ bool applyResolution(int w, int h) {
   }
 
   xSemaphoreTake(g_vga_mutex, portMAX_DELAY);
-  DisplayController->setResolution(QVGA_320x240_60Hz);
+  DisplayController->setResolution(QVGA_SAFE_MODELINE);
   if (g_screen_ox != 0 || g_screen_oy != 0) {
     DisplayController->moveScreen(g_screen_ox, g_screen_oy);
   }
@@ -1165,7 +1186,11 @@ static void handlePacket(const PacketHeader& hdr, const uint8_t* payload) {
       } else if (hdr.flags == CTRL_MOVE_SCREEN) {
         int dx = (int16_t)hdr.param1;
         int dy = (int16_t)hdr.param2;
-        shiftScreen(dx, dy);
+        if (dx == 0 && dy == 0) {
+          shiftScreen(-g_screen_ox, -g_screen_oy);
+        } else {
+          shiftScreen(dx, dy);
+        }
       }
       break;
     }
@@ -1173,6 +1198,8 @@ static void handlePacket(const PacketHeader& hdr, const uint8_t* payload) {
     case PKT_RESET: {
       g_is_streaming = false;
       g_audio_head = g_audio_tail;
+      g_audio_underruns = 0;
+      g_audio_was_empty = true;
       g_real_fps = 0.0f;
       g_fps_window_frames = 0;
       g_fps_window_start = 0;
@@ -1190,6 +1217,71 @@ static void handlePacket(const PacketHeader& hdr, const uint8_t* payload) {
       }
       break;
     }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Core 1: Dedicated Low-Latency UDP Audio Receiver (Port 5557, Wi-Fi Mode)
+// Bypasses TCP head-of-line blocking behind large 57.6 KB video frames!
+// -----------------------------------------------------------------------------
+static void audioUdpTask(void* pvParameters) {
+  static uint8_t udp_pkt[1600];
+  while (true) {
+    if (WiFi.status() != WL_CONNECTED) {
+      vTaskDelay(pdMS_TO_TICKS(300));
+      continue;
+    }
+
+    int usock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (usock < 0) {
+      vTaskDelay(pdMS_TO_TICKS(300));
+      continue;
+    }
+
+    int opt = 1;
+    setsockopt(usock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    int rcvbuf = 32768;
+    setsockopt(usock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    struct sockaddr_in uaddr;
+    memset(&uaddr, 0, sizeof(uaddr));
+    uaddr.sin_family = AF_INET;
+    uaddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    uaddr.sin_port = htons(UDP_AUDIO_PORT);
+
+    if (bind(usock, (struct sockaddr*)&uaddr, sizeof(uaddr)) != 0) {
+      close(usock);
+      vTaskDelay(pdMS_TO_TICKS(300));
+      continue;
+    }
+
+    while (WiFi.status() == WL_CONNECTED) {
+      int n = recvfrom(usock, udp_pkt, sizeof(udp_pkt), 0, nullptr, nullptr);
+      if (n < 0) {
+        int err = errno;
+        if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) {
+          vTaskDelay(1);
+          continue;
+        }
+        break;
+      }
+      if (n < (int)sizeof(PacketHeader)) continue;
+      PacketHeader hdr;
+      memcpy(&hdr, udp_pkt, sizeof(PacketHeader));
+      if (hdr.magic != PROTOCOL_MAGIC) continue;
+      if (hdr.payload_len > (uint32_t)(n - (int)sizeof(PacketHeader))) continue;
+      const uint8_t* payload = udp_pkt + sizeof(PacketHeader);
+      if (hdr.pkt_type == PKT_AUDIO_PCM8) {
+        initAudioDAC(hdr.param1);
+        pushAudioPCM8(payload, hdr.payload_len);
+      } else if (hdr.pkt_type == PKT_AUDIO_ADPCM) {
+        initAudioDAC(hdr.param1);
+        decodeAndPushADPCM(payload, hdr.payload_len, hdr.param2);
+      }
+    }
+
+    close(usock);
+    vTaskDelay(pdMS_TO_TICKS(300));
   }
 }
 
@@ -1413,7 +1505,8 @@ static void printInfoJSON() {
     "{\"name\":\"%s\",\"ver\":\"%s\",\"mode\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\","
     "\"rssi\":%d,\"bt_mac\":\"%s\",\"wifi_mac\":\"%s\",\"w\":%d,\"h\":%d,"
     "\"screen_ox\":%d,\"screen_oy\":%d,\"audio_rate\":%u,\"audio_fill\":%u,"
-    "\"audio_played\":%u,\"audio_isr\":%u,\"dac_min\":%u,\"dac_max\":%u,"
+    "\"audio_played\":%u,\"audio_isr\":%u,\"audio_underruns\":%u,\"audio_udp_port\":%u,"
+    "\"dac_min\":%u,\"dac_max\":%u,"
     "\"free_heap_kb\":%u,\"free_psram_kb\":%u,\"audio_buf_kb\":%u,\"streaming\":%s,"
     "\"client\":%s,\"fps\":%.1f}\n",
     BT_DEVICE_NAME, FW_VERSION,
@@ -1424,6 +1517,7 @@ static void printInfoJSON() {
     (int)g_screen_ox, (int)g_screen_oy,
     (unsigned)g_audio_rate, (unsigned)getAudioFillPercent(),
     (unsigned)g_audio_played, (unsigned)g_audio_isr_ticks,
+    (unsigned)g_audio_underruns, (unsigned)UDP_AUDIO_PORT,
     (unsigned)g_dac_min, (unsigned)g_dac_max,
     (unsigned)(ESP.getFreeHeap() / 1024),
     (unsigned)(ESP.getFreePsram() / 1024),
@@ -1544,8 +1638,9 @@ void setup() {
   Serial.begin(115200);
   delay(200);
 
-  g_vga_mutex = xSemaphoreCreateMutex();
-  g_tx_mutex  = xSemaphoreCreateMutex();
+  g_vga_mutex        = xSemaphoreCreateMutex();
+  g_tx_mutex         = xSemaphoreCreateMutex();
+  g_audio_prod_mutex = xSemaphoreCreateMutex();
 
   loadConfig();
 
@@ -1603,7 +1698,7 @@ void setup() {
         Serial.println("[WiFi] Not connected yet (will retry in background).");
       }
     }
-    initAudioBuffer(24 * 1024);
+    initAudioBuffer(32 * 1024);
   }
 
   // Initialize Audio DAC Timer 3
@@ -1615,10 +1710,11 @@ void setup() {
   // Initial Standby Dashboard
   drawStandbyDashboard();
 
-  // Start network/BT worker task on Core 0
+  // Start network/BT worker task on Core 0 (+ dedicated UDP audio task on Core 1 for Wi-Fi)
   if (g_transport_mode == MODE_BT) {
     xTaskCreatePinnedToCore(btServerTask, "BTServer", 4096, nullptr, 3, nullptr, 0);
   } else {
+    xTaskCreatePinnedToCore(audioUdpTask, "AudioUDP", 3072, nullptr, 4, nullptr, 1);
     xTaskCreatePinnedToCore(wifiServerTask, "WiFiServer", 12288, nullptr, 3, nullptr, 0);
   }
 

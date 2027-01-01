@@ -6,7 +6,7 @@ This document details the binary wire protocol, ESP32 memory layout, GPU GLSL DS
 
 ## 1. Binary Wire Protocol v2.0 (`FGL2`)
 
-Every packet on both **Wi-Fi TCP (`:5555`)** and **Bluetooth Classic SPP (`FabGL-Streamer`)** starts with a fixed **14-byte little-endian packed header**:
+Every control/video packet on both **Wi-Fi TCP (`:5555`)** and **Bluetooth Classic SPP (`FabGL-Streamer`)** starts with a fixed **14-byte little-endian packed header**. In Wi-Fi mode, audio packets travel over a dedicated **UDP port `:5557`** (unfragmented 25 ms datagrams) to eliminate TCP head-of-line blocking behind large video frames:
 
 ```c
 #pragma pack(push, 1)
@@ -33,7 +33,7 @@ struct PacketHeader {
 | `0x06` | `PKT_VIDEO_HALF_PACK6` | PC → ESP32 | Half-res (`160×120`) 6-bit packed (`14,400 B`), 2×2 pixel-doubled |
 | `0x10` | `PKT_AUDIO_PCM8` | PC → ESP32 | Unsigned 8-bit noise-shaped PCM (`param1=sample_rate`) |
 | `0x11` | `PKT_AUDIO_ADPCM` | PC → ESP32 | 4-bit Intel/DVI IMA-ADPCM (`param1=rate`, `param2=samples`, 4-byte state hdr) |
-| `0x20` | `PKT_CONTROL` | PC → ESP32 | `flags`: `0x01` OSD, `0x02` Res, `0x03` Mode (`0=Wi-Fi, 1=BT`), `0x04` Vol |
+| `0x20` | `PKT_CONTROL` | PC → ESP32 | `flags`: `0x01` OSD, `0x02` Res, `0x03` Mode (`0=Wi-Fi, 1=BT`), `0x04` Vol, `0x05` Shift (`0,0` resets center) |
 | `0x21` | `PKT_RESET` | PC → ESP32 | Stop streaming, silence DAC cleanly, redraw standby dashboard |
 | `0x30` | `PKT_CAPTURE_REQ` | PC → ESP32 | Request exact live VGA hardware framebuffer readback |
 | `0x31` | `PKT_CAPTURE_RESP` | ESP32 → PC | Raw RGB222 snapshot (`w×h` bytes, includes live OSD overlay) |
@@ -65,8 +65,9 @@ The ESP32-D0WD-V3 has a strict `IRAM0` code ceiling and limited contiguous DMA-c
 1. **`StreamVGAController : public fabgl::VGABaseController`**
    - Keeps FabGL's hardware I2S1 DMA VGA signal generation while dead-stripping `vgacontroller.cpp.o`.
    - Frees **8,389 bytes** of IRAM, fitting both Wi-Fi and Bluetooth Classic SPP inside **one unified binary** (`Flash: 50.5%`, `Static RAM: 18.7%`, zero edits to FabGL).
-2. **VGA-First Allocation Order**
-   - `QVGA_320x240_60Hz` reserves its contiguous `76,800 B` DMA framebuffer **before** starting Bluedroid or Wi-Fi, guaranteeing full `320×240` viewport in **both** modes (previously Bluedroid fragmented SRAM down to `320×98`).
+2. **VGA-First Allocation & TV-Safe Modeline**
+   - Uses a VESA-exact `31.468 kHz / 60 Hz` DoubleScan modeline (`13.972 MHz`, `444` total clocks, `HFrontPorch=24`, `HSync=52`, `HBackPorch=48`) that prevents left/right clipping on consumer TVs/monitors and allows bidirectional `moveScreen(dx, 0)` centering.
+   - Reserves its contiguous `76,800 B` DMA framebuffer **before** starting Bluedroid or Wi-Fi, guaranteeing full `320×240` viewport in **both** modes.
 3. **128 KB PSRAM Bluetooth Ring Buffer (`SerialBT.onData`)**
    - Arduino-ESP32's `BluetoothSerial` uses a hardcoded 512-byte `_spp_rx_queue` that silently drops bytes above ~250 kbps.
    - Registering `SerialBT.onData()` bypasses `_spp_rx_queue` entirely and copies raw SPP payloads straight into a lock-free 128 KB PSRAM ring buffer (`g_bt_ring`), achieving **1,035 kbps zero-drop** wireless streaming.
@@ -79,7 +80,7 @@ The ESP32-D0WD-V3 has a strict `IRAM0` code ceiling and limited contiguous DMA-c
 
 | Mode | VGA Viewport | Audio Ring Buffer (Internal SRAM) | Free Internal SRAM (Standby) | Free PSRAM (Standby) |
 |---|---|---|---|---|
-| **Wi-Fi TCP** | `320×240` 64-color | `24 KB` (750 ms @ 32 kHz) | `50 KB` | `3,797 KB` |
+| **Wi-Fi TCP + UDP `:5557` Audio** | `320×240` 64-color | `32 KB` (1,000 ms @ 32 kHz) | `~40 KB` | `3,797 KB` |
 | **Bluetooth Classic SPP** | `320×240` 64-color | `4 KB` (256 ms @ 16 kHz) | `14 KB` (`7–8 KB` streaming) | `3,660 KB` |
 
 ---

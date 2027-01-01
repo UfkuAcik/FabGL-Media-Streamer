@@ -34,6 +34,7 @@ from desktop.protocol import (
     PROTOCOL_MAGIC,
     TCP_STREAM_PORT,
     TelemetryData,
+    UDP_AUDIO_PORT,
     UDP_DISCOVER_PORT,
     pack_capture_req,
     pack_control_packet,
@@ -281,6 +282,8 @@ class StreamTransport:
         self.endpoint_label: str = ""
 
         self._sock: Optional[socket.socket] = None
+        self._audio_udp_sock: Optional[socket.socket] = None
+        self._target_ip: str = ""
         self._ser: Optional[serial.Serial] = None
         self._tx_lock = threading.Lock()
         self._rx_thread: Optional[threading.Thread] = None
@@ -316,6 +319,13 @@ class StreamTransport:
             # The RX loop uses select.select() with 0.25s timeout for clean shutdown.
             s.settimeout(10.0)
             self._sock = s
+            self._target_ip = ip
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            except Exception:
+                pass
+            self._audio_udp_sock = udp
             self.mode = MODE_WIFI
             self.is_connected = True
             self.endpoint_label = f"Wi-Fi {ip}:{port}"
@@ -446,6 +456,24 @@ class StreamTransport:
             self.disconnect()
             return False
 
+    def send_audio(self, data: bytes) -> bool:
+        """
+        Send audio packet over dedicated UDP :5557 in Wi-Fi mode (zero head-of-line
+        blocking behind TCP video frames!), falling back to in-band SPP in Bluetooth mode.
+        """
+        if not self.is_connected or not data:
+            return False
+        if self.mode == MODE_WIFI and self._audio_udp_sock is not None and self._target_ip:
+            try:
+                self._audio_udp_sock.sendto(data, (self._target_ip, UDP_AUDIO_PORT))
+                n = len(data)
+                self.bytes_sent += n
+                self._stat_bytes += n
+                return True
+            except Exception:
+                return False
+        return self.send_raw(data)
+
     def send_media_frame(
         self,
         video_pkt: Optional[bytes],
@@ -534,6 +562,13 @@ class StreamTransport:
                 except Exception:
                     pass
                 self._sock = None
+            if self._audio_udp_sock is not None:
+                try:
+                    self._audio_udp_sock.close()
+                except Exception:
+                    pass
+                self._audio_udp_sock = None
+            self._target_ip = ""
             if self._ser is not None:
                 try:
                     self._ser.close()

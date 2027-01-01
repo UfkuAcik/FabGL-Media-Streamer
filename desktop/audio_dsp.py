@@ -24,17 +24,20 @@ class AudioDspEngine:
         self.bass_db = 0.0
         self.mid_db = 0.0
         self.treble_db = 0.0
+        self.buzzer_boost = False
 
         # Persistent DSP state (prevents boundary clicks between chunks!)
         self._dc_x1 = 0.0
         self._dc_y1 = 0.0
         self._err_state = 0.0
+        self._agc_gain = 1.0
         self._rng = np.random.default_rng(42)
 
     def reset_state(self):
         self._dc_x1 = 0.0
         self._dc_y1 = 0.0
         self._err_state = 0.0
+        self._agc_gain = 1.0
 
     def set_params(
         self,
@@ -45,6 +48,7 @@ class AudioDspEngine:
         bass_db: float = 0.0,
         mid_db: float = 0.0,
         treble_db: float = 0.0,
+        buzzer_boost: bool = False,
     ):
         if sample_rate and sample_rate != self.sample_rate:
             self.sample_rate = int(sample_rate)
@@ -54,6 +58,7 @@ class AudioDspEngine:
         self.bass_db = float(bass_db)
         self.mid_db = float(mid_db)
         self.treble_db = float(treble_db)
+        self.buzzer_boost = bool(buzzer_boost)
 
     def _apply_eq(self, samples: np.ndarray) -> np.ndarray:
         if abs(self.bass_db) < 0.1 and abs(self.mid_db) < 0.1 and abs(self.treble_db) < 0.1:
@@ -73,6 +78,32 @@ class AudioDspEngine:
         gain_db = bass_w * self.bass_db + mid_w * self.mid_db + treb_w * self.treble_db
         gain_lin = np.power(10.0, gain_db / 20.0).astype(np.float32)
         return np.fft.irfft(spec * gain_lin, n=n).astype(np.float32)
+
+    def _apply_buzzer_boost(self, samples: np.ndarray) -> np.ndarray:
+        """
+        Hardware-matched acoustic EQ + smooth AGC for Olimex Rev B onboard buzzer
+        (GPIO 25 -> R36 150R -> Q3 BC817-40 -> BUZ1 PB1221P 2 kHz magnetic buzzer).
+        """
+        x = samples
+        n = x.size
+        if n >= 32:
+            spec = np.fft.rfft(x)
+            freqs = np.fft.rfftfreq(n, d=1.0 / max(self.sample_rate, 1000))
+            hp_db = -24.0 * np.clip((360.0 - freqs) / 280.0, 0.0, 1.0)
+            bell = np.exp(-0.5 * ((np.log2(np.maximum(freqs, 20.0) / 2100.0)) / 0.85) ** 2)
+            pres_db = 7.5 * bell
+            hf_db = -5.0 * np.clip((freqs - 7000.0) / 4000.0, 0.0, 1.0)
+            gain_lin = np.power(10.0, (hp_db + pres_db + hf_db) / 20.0).astype(np.float32)
+            x = np.fft.irfft(spec * gain_lin, n=n).astype(np.float32)
+
+        rms = float(np.sqrt(np.mean(x * x)) + 1e-6)
+        if rms > 0.008:
+            target_gain = float(np.clip(0.38 / rms, 1.0, 4.0))
+        else:
+            target_gain = 1.0
+        alpha = 0.35 if target_gain < self._agc_gain else 0.12
+        self._agc_gain += (target_gain - self._agc_gain) * alpha
+        return x * float(self._agc_gain)
 
     def process_float32(self, pcm_f32: np.ndarray) -> tuple:
         """
@@ -96,10 +127,15 @@ class AudioDspEngine:
         # 2. 3-band EQ
         x = self._apply_eq(x)
 
-        # 3. Volume + Soft-knee Dynamic Compressor & Limiter
-        x = x * self.volume
-        # Soft saturation boosts quiet dialog while preventing harsh 8-bit clipping
-        x = np.tanh(x * 1.15) * 0.96
+        # 3. Optional PB1221P Buzzer Boost (OFF by default for clean 3.5 mm headphones)
+        if self.buzzer_boost:
+            x = self._apply_buzzer_boost(x)
+            x = x * self.volume
+            x = np.tanh(x * 1.80) * 0.98
+        else:
+            x = x * self.volume
+            # Gentle clean soft-limiter keeps 3.5 mm headphone output undistorted
+            x = np.tanh(x * 1.05) * 0.95
 
         # 4. Signed 16-bit output (for IMA-ADPCM path)
         pcm_i16 = np.clip(x * 32767.0, -32768.0, 32767.0).astype(np.int16)
