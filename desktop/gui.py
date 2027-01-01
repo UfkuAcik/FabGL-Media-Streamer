@@ -23,7 +23,7 @@ from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QProgressBar, QPushButton, QSlider, QStackedWidget, QStatusBar,
+    QProgressBar, QPushButton, QSizePolicy, QSlider, QStackedWidget, QStatusBar,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -421,6 +421,9 @@ class VideoStreamerApp(QMainWindow):
         self._pause_ev = threading.Event()
         self._pause_ev.set()
         self._worker: Optional[threading.Thread] = None
+        self._audio_pump: Optional[threading.Thread] = None
+        self._audio_reset_ev = threading.Event()
+        self.audio_level_pct = 0
 
         self._build_ui()
         self._connect_signals()
@@ -459,22 +462,31 @@ class VideoStreamerApp(QMainWindow):
         conn_l.addWidget(self.btn_bt)
 
         self.conn_stack = QStackedWidget()
-        # Wi-Fi page
+        # Wi-Fi page (compact spacing between IP/Port labels and inputs!)
         wp = QWidget()
         wl = QHBoxLayout(wp)
-        wl.setContentsMargins(4, 0, 0, 0)
-        wl.addWidget(QLabel("IP:"))
-        self.ip_edit = QLineEdit("192.168.1.7")
-        self.ip_edit.setFixedWidth(115)
+        wl.setContentsMargins(6, 0, 0, 0)
+        wl.setSpacing(5)
+        ip_lbl = QLabel("IP:")
+        ip_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        wl.addWidget(ip_lbl)
+        self.ip_edit = QLineEdit("192.168.1.11")
+        self.ip_edit.setFixedWidth(108)
         wl.addWidget(self.ip_edit)
-        wl.addWidget(QLabel("Port:"))
+        wl.addSpacing(6)
+        port_lbl = QLabel("Port:")
+        port_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        wl.addWidget(port_lbl)
         self.port_edit = QLineEdit(str(TCP_STREAM_PORT))
-        self.port_edit.setFixedWidth(50)
+        self.port_edit.setFixedWidth(48)
         wl.addWidget(self.port_edit)
+        wl.addSpacing(6)
         self.discover_btn = QPushButton("🔍 Discover")
         wl.addWidget(self.discover_btn)
-        self.wifi_cfg_btn = QPushButton("📡 USB Wi-Fi")
+        self.wifi_cfg_btn = QPushButton("📡 WiFi Cfg")
+        self.wifi_cfg_btn.setToolTip("Save 2.4 GHz Wi-Fi credentials to ESP32 Flash via USB")
         wl.addWidget(self.wifi_cfg_btn)
+        wl.addStretch(1)
         self.conn_stack.addWidget(wp)
 
         # Bluetooth page
@@ -503,7 +515,7 @@ class VideoStreamerApp(QMainWindow):
         self.conn_lbl.setStyleSheet("color: #f87171; font-weight: bold;")
         conn_l.addWidget(self.conn_lbl)
 
-        self.switch_mode_btn = QPushButton("⇄ Switch Board")
+        self.switch_mode_btn = QPushButton("⇄ Mode Select")
         self.switch_mode_btn.setToolTip("Switch Olimex ESP32 between Wi-Fi and Bluetooth SPP mode and reboot")
         conn_l.addWidget(self.switch_mode_btn)
 
@@ -677,16 +689,39 @@ class VideoStreamerApp(QMainWindow):
         self.mute_chk = QCheckBox("Mute")
         btn_row.addWidget(self.mute_chk)
 
-        btn_row.addSpacing(12)
-        btn_row.addWidget(QLabel("🔊 Vol:"))
+        btn_row.addSpacing(8)
+        btn_row.addWidget(QLabel("🔊"))
         self.vol_slider = QSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 200)
         self.vol_slider.setValue(100)
-        self.vol_slider.setFixedWidth(115)
+        self.vol_slider.setFixedWidth(95)
         btn_row.addWidget(self.vol_slider)
         self.vol_lbl = QLabel("100%")
-        self.vol_lbl.setFixedWidth(38)
+        self.vol_lbl.setFixedWidth(36)
         btn_row.addWidget(self.vol_lbl)
+
+        self.vu_bar = QProgressBar()
+        self.vu_bar.setRange(0, 100)
+        self.vu_bar.setValue(0)
+        self.vu_bar.setTextVisible(False)
+        self.vu_bar.setFixedSize(48, 8)
+        self.vu_bar.setToolTip("Live audio level sent to GPIO 25 DAC")
+        btn_row.addWidget(self.vu_bar)
+
+        btn_row.addSpacing(8)
+        btn_row.addWidget(QLabel("VGA:"))
+        self.vga_left_btn = QPushButton("◀")
+        self.vga_left_btn.setFixedWidth(32)
+        self.vga_left_btn.setStyleSheet("padding: 3px 4px;")
+        self.vga_left_btn.setToolTip("Shift VGA image left (saved to ESP32 NVS)")
+        self.vga_left_btn.clicked.connect(lambda: self._shift_vga(-4))
+        self.vga_right_btn = QPushButton("▶")
+        self.vga_right_btn.setFixedWidth(32)
+        self.vga_right_btn.setStyleSheet("padding: 3px 4px;")
+        self.vga_right_btn.setToolTip("Shift VGA image right (saved to ESP32 NVS)")
+        self.vga_right_btn.clicked.connect(lambda: self._shift_vga(4))
+        btn_row.addWidget(self.vga_left_btn)
+        btn_row.addWidget(self.vga_right_btn)
 
         btn_row.addStretch()
         self.active_badge = QLabel("320×240 • 30 FPS • Wi-Fi")
@@ -1021,7 +1056,17 @@ class VideoStreamerApp(QMainWindow):
             self.conn_lbl.setText("● Offline")
             self.conn_lbl.setStyleSheet("color: #f87171; font-weight: bold;")
             self.connect_btn.setText("Connect")
+            # Cleanly reset playback state if connection dropped mid-stream!
+            if self.is_playing:
+                self._stop(send_reset=False)
         self.status_bar.showMessage(msg)
+
+    def _shift_vga(self, dx: int):
+        if self.transport.is_connected:
+            self.transport.move_screen(dx, 0)
+            self.status_bar.showMessage(f"Shifted VGA screen horizontally by {dx:+d} px (saved to NVS)")
+        else:
+            self.status_bar.showMessage("Connect to ESP32 first to adjust VGA horizontal position.")
 
     def _switch_board_mode(self):
         target_mode = MODE_BT if self.transport_mode == MODE_WIFI else MODE_WIFI
@@ -1146,21 +1191,26 @@ class VideoStreamerApp(QMainWindow):
             self._pause_ev.clear()
             self.pause_btn.setText("▶ Resume")
 
-    def _stop(self):
+    def _stop(self, send_reset: bool = True):
         self.is_playing = False
         self.is_paused = False
         self._stop_ev.set()
         self._pause_ev.set()
-        if self._worker:
+        if self._audio_pump and self._audio_pump.is_alive():
+            self._audio_pump.join(timeout=1.0)
+        self._audio_pump = None
+        if self._worker and self._worker.is_alive():
             self._worker.join(timeout=1.5)
-            self._worker = None
+        self._worker = None
         self.media.close()
         self.screen_cap.stop_audio()
+        self.audio_level_pct = 0
+        self.vu_bar.setValue(0)
         self.play_btn.setEnabled(True)
         self.pause_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
         self.pause_btn.setText("⏸ Pause")
-        if self.transport.is_connected:
+        if send_reset and self.transport.is_connected:
             self.transport.send_reset()
 
     def _seek(self, val: int):
@@ -1211,6 +1261,78 @@ class VideoStreamerApp(QMainWindow):
         dith_img = QImage(p_bytes, w, h, w * 3, QImage.Format.Format_RGB888).copy()
         self.frame_ready.emit(orig_img, dith_img)
 
+    def _audio_pump_loop(self, is_desktop: bool, sr: int, adpcm: bool):
+        """
+        Dedicated 40 ms wall-clock audio pump decoupled from video FPS.
+        Keeps ESP32's internal SRAM DAC ring buffer smoothly filled even when
+        full-resolution dithered video runs at 5-18 FPS!
+        """
+        audio_dsp = AudioDspEngine(sr)
+        chunk_s = 0.040
+        chunk_samples = max(256, int(round(sr * chunk_s)))
+        prefill_chunks = 5  # ~200 ms startup cushion
+        t0 = time.perf_counter()
+        sent_samples = 0
+
+        # Initial prefill so audio starts immediately without underrun
+        for _ in range(prefill_chunks):
+            if self._stop_ev.is_set() or not self._pause_ev.is_set():
+                break
+            if is_desktop:
+                f32 = self.screen_cap.read_audio_samples(chunk_samples)
+            else:
+                f32, _ = self.media.read_audio_samples(chunk_samples, wait_ms=20.0)
+            audio_dsp.set_params(sr, self.volume, self.audio_mute, self.noise_shaping,
+                                 self.bass_db, self.mid_db, self.treble_db)
+            pcm_u8, pcm_i16, proc = audio_dsp.process_float32(f32)
+            self.audio_level_pct = int(min(100, np.sqrt(np.mean(proc * proc)) * 220.0)) if proc.size else 0
+            apkt = pack_audio_adpcm_packet(pcm_i16, sr) if adpcm else pack_audio_pcm8_packet(pcm_u8, sr)
+            if self.transport.is_connected:
+                self.transport.send_raw(apkt)
+            sent_samples += chunk_samples
+
+        while not self._stop_ev.is_set():
+            self._pause_ev.wait()
+            if self._stop_ev.is_set():
+                break
+            if self._audio_reset_ev.is_set():
+                self._audio_reset_ev.clear()
+                audio_dsp.reset_state()
+                t0 = time.perf_counter()
+                sent_samples = 0
+                continue
+
+            # Gentle telemetry-driven backpressure so buffer stays in sweet spot (25-75%)
+            if self.transport.is_connected and self.transport.telemetry.audio_fill_pct > 75:
+                time.sleep(0.025)
+                continue
+
+            elapsed = time.perf_counter() - t0
+            target_samples = int(round(elapsed * sr)) + (chunk_samples * prefill_chunks)
+            need = target_samples - sent_samples
+            if need < chunk_samples // 2:
+                time.sleep(0.012)
+                continue
+            if need > chunk_samples * 3:
+                # Re-anchor clock cleanly after temporary pause/stall
+                t0 = time.perf_counter()
+                sent_samples = chunk_samples * prefill_chunks
+                need = chunk_samples
+
+            if is_desktop:
+                f32 = self.screen_cap.read_audio_samples(need)
+            else:
+                f32, _ = self.media.read_audio_samples(need, wait_ms=15.0)
+            audio_dsp.set_params(sr, self.volume, self.audio_mute, self.noise_shaping,
+                                 self.bass_db, self.mid_db, self.treble_db)
+            pcm_u8, pcm_i16, proc = audio_dsp.process_float32(f32)
+            self.audio_level_pct = int(min(100, np.sqrt(np.mean(proc * proc)) * 220.0)) if proc.size else 0
+            apkt = pack_audio_adpcm_packet(pcm_i16, sr) if adpcm else pack_audio_pcm8_packet(pcm_u8, sr)
+            if self.transport.is_connected:
+                self.transport.send_raw(apkt)
+            sent_samples += need
+            time.sleep(0.010)
+
     def _loop_video(self, gpu_dsp: GPUDspEngine, audio_dsp: AudioDspEngine):
         w, h = self.res_w, self.res_h
         fps = self.target_fps
@@ -1223,9 +1345,15 @@ class VideoStreamerApp(QMainWindow):
             start_time=self.current_pos, target_fps=fps, audio_sample_rate=sr,
             scale_w=dw, scale_h=dh, aspect_mode=self.aspect_mode, audio_only=False,
         )
+        # Start decoupled real-time audio pump so GPIO 25 DAC never starves!
+        if self.media.media_info.get("has_audio", False):
+            self._audio_reset_ev.clear()
+            self._audio_pump = threading.Thread(
+                target=self._audio_pump_loop, args=(False, sr, adpcm), daemon=True
+            )
+            self._audio_pump.start()
+
         frame_bytes = dw * dh * 3
-        spf_float = sr / fps
-        audio_acc = 0.0
         frame_dt = 1.0 / fps
         next_t = time.perf_counter()
         prev_u8 = None
@@ -1239,11 +1367,11 @@ class VideoStreamerApp(QMainWindow):
             if self._seek_req:
                 self._seek_req = False
                 self.current_pos = self._seek_time
-                audio_dsp.reset_state()
                 self.media.start_pipeline(
                     start_time=self._seek_time, target_fps=fps, audio_sample_rate=sr,
                     scale_w=dw, scale_h=dh, aspect_mode=self.aspect_mode, audio_only=False,
                 )
+                self._audio_reset_ev.set()
                 prev_u8 = None
                 prev_half = None
                 next_t = time.perf_counter()
@@ -1254,17 +1382,6 @@ class VideoStreamerApp(QMainWindow):
                 self.media_ended.emit()
                 break
 
-            audio_pkt = None
-            if self.media.media_info.get("has_audio", False):
-                audio_acc += spf_float
-                n_samp = int(audio_acc)
-                audio_acc -= n_samp
-                f32, _ = self.media.read_audio_samples(n_samp, wait_ms=4.0)
-                audio_dsp.set_params(sr, self.volume, self.audio_mute, self.noise_shaping,
-                                     self.bass_db, self.mid_db, self.treble_db)
-                pcm_u8, pcm_i16, _ = audio_dsp.process_float32(f32)
-                audio_pkt = pack_audio_adpcm_packet(pcm_i16, sr) if adpcm else pack_audio_pcm8_packet(pcm_u8, sr)
-
             gpu_dsp.resize(dw, dh)
             gpu_dsp.set_dsp_params(**self.dsp_params)
             packed_u8, preview_rgb = gpu_dsp.process_frame(raw_rgb, dw, dh)
@@ -1272,7 +1389,7 @@ class VideoStreamerApp(QMainWindow):
             fidx += 1
 
             if self.transport.is_connected:
-                self.transport.send_media_frame(v_pkt, audio_pkt, raw_video_bytes=w * h, codec_name=codec)
+                self.transport.send_media_frame(v_pkt, None, raw_video_bytes=w * h, codec_name=codec)
 
             self._emit_preview(raw_rgb, preview_rgb, dw, dh)
             self.current_pos += frame_dt
@@ -1331,6 +1448,7 @@ class VideoStreamerApp(QMainWindow):
             audio_dsp.set_params(sr, self.volume, self.audio_mute, self.noise_shaping,
                                  self.bass_db, self.mid_db, self.treble_db)
             pcm_u8, pcm_i16, proc_f32 = audio_dsp.process_float32(f32)
+            self.audio_level_pct = int(min(100, np.sqrt(np.mean(proc_f32 * proc_f32)) * 220.0)) if proc_f32.size else 0
             audio_pkt = pack_audio_adpcm_packet(pcm_i16, sr) if adpcm else pack_audio_pcm8_packet(pcm_u8, sr)
 
             viz.style = self.viz_style
@@ -1354,6 +1472,7 @@ class VideoStreamerApp(QMainWindow):
                 next_t = time.perf_counter()
 
     def _loop_desktop(self, gpu_dsp: GPUDspEngine, audio_dsp: AudioDspEngine):
+        import mss
         w, h = self.res_w, self.res_h
         fps = self.target_fps
         sr = self.audio_rate
@@ -1361,48 +1480,42 @@ class VideoStreamerApp(QMainWindow):
         self.screen_cap.monitor_idx = int(self.mon_combo.currentData() or 1)
         if self.sys_audio_chk.isChecked():
             self.screen_cap.start_audio(sr)
+            self._audio_reset_ev.clear()
+            self._audio_pump = threading.Thread(
+                target=self._audio_pump_loop, args=(True, sr, adpcm), daemon=True
+            )
+            self._audio_pump.start()
 
-        spf_float = sr / fps
-        audio_acc = 0.0
         frame_dt = 1.0 / fps
         next_t = time.perf_counter()
         prev_u8 = None
         prev_half = None
         fidx = 0
 
-        while not self._stop_ev.is_set():
-            self._pause_ev.wait()
-            if self._stop_ev.is_set():
-                break
+        # Own mss.mss() strictly inside this worker thread so restarts never crash GDI!
+        with mss.mss() as sct:
+            while not self._stop_ev.is_set():
+                self._pause_ev.wait()
+                if self._stop_ev.is_set():
+                    break
 
-            raw_rgb, cw, ch = self.screen_cap.capture_frame(w, h, self.aspect_mode)
-            audio_pkt = None
-            if self.screen_cap.audio_enabled:
-                audio_acc += spf_float
-                n_samp = int(audio_acc)
-                audio_acc -= n_samp
-                f32 = self.screen_cap.read_audio_samples(n_samp)
-                audio_dsp.set_params(sr, self.volume, self.audio_mute, self.noise_shaping,
-                                     self.bass_db, self.mid_db, self.treble_db)
-                pcm_u8, pcm_i16, _ = audio_dsp.process_float32(f32)
-                audio_pkt = pack_audio_adpcm_packet(pcm_i16, sr) if adpcm else pack_audio_pcm8_packet(pcm_u8, sr)
+                raw_rgb, cw, ch = self.screen_cap.capture_with_sct(sct, w, h, self.aspect_mode)
+                if raw_rgb:
+                    gpu_dsp.resize(w, h)
+                    gpu_dsp.set_dsp_params(**self.dsp_params)
+                    packed_u8, preview_rgb = gpu_dsp.process_frame(raw_rgb, cw, ch)
+                    v_pkt, codec, prev_u8, prev_half = self._encode_video(packed_u8, prev_u8, prev_half, fidx)
+                    fidx += 1
+                    if self.transport.is_connected:
+                        self.transport.send_media_frame(v_pkt, None, raw_video_bytes=w * h, codec_name=codec)
+                    self._emit_preview(raw_rgb, preview_rgb, cw, ch)
 
-            if raw_rgb:
-                gpu_dsp.resize(w, h)
-                gpu_dsp.set_dsp_params(**self.dsp_params)
-                packed_u8, preview_rgb = gpu_dsp.process_frame(raw_rgb, cw, ch)
-                v_pkt, codec, prev_u8, prev_half = self._encode_video(packed_u8, prev_u8, prev_half, fidx)
-                fidx += 1
-                if self.transport.is_connected:
-                    self.transport.send_media_frame(v_pkt, audio_pkt, raw_video_bytes=w * h, codec_name=codec)
-                self._emit_preview(raw_rgb, preview_rgb, cw, ch)
-
-            next_t += frame_dt
-            sleep_s = next_t - time.perf_counter()
-            if sleep_s > 0:
-                time.sleep(sleep_s)
-            else:
-                next_t = time.perf_counter()
+                next_t += frame_dt
+                sleep_s = next_t - time.perf_counter()
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                else:
+                    next_t = time.perf_counter()
 
     # ------------------------------------------------------------------ UI Updates
     @Slot(QImage, QImage)
@@ -1421,6 +1534,7 @@ class VideoStreamerApp(QMainWindow):
             )
 
     def _update_status_bar(self):
+        self.vu_bar.setValue(self.audio_level_pct if self.is_playing else 0)
         if self.media_duration > 0 and self.is_playing and self.media_mode != 2:
             self.time_lbl.setText(f"{self._fmt_time(self.current_pos)} / {self._fmt_time(self.media_duration)}")
             self.seek_slider.blockSignals(True)

@@ -77,6 +77,7 @@ static const char*    FW_VERSION        = "2.0.0";
 #define CTRL_SET_RES          0x02
 #define CTRL_SET_MODE         0x03
 #define CTRL_SET_VOLUME       0x04
+#define CTRL_MOVE_SCREEN      0x05
 
 #define PKT_CAPTURE_REQ       0x30
 #define PKT_CAPTURE_RESP      0x31
@@ -197,6 +198,8 @@ static uint8_t  g_rgb222_to_raw[64];
 // Active display & transport state
 static volatile int      g_fb_width         = 320;
 static volatile int      g_fb_height        = 240;
+static volatile int      g_screen_ox        = -12; // Horizontal safe-area centering offset
+static volatile int      g_screen_oy        = 0;
 static volatile uint8_t  g_transport_mode   = MODE_WIFI;
 static volatile bool     g_osd_enabled      = true;
 static volatile int      g_audio_vol_scale  = 256; // 0..256 (1.0 = 256)
@@ -224,9 +227,13 @@ static uint8_t*         g_audio_buf       = nullptr;
 static uint32_t         g_audio_buf_size  = 0;
 static volatile uint32_t g_audio_head     = 0;
 static volatile uint32_t g_audio_tail     = 0;
-static volatile uint8_t  g_last_dac_val   = 128;
+static volatile uint8_t  g_last_dac_val    = 128;
 static hw_timer_t*      g_audio_hw_timer  = nullptr;
-static volatile uint32_t g_audio_rate     = 0;
+static volatile uint32_t g_audio_rate      = 0;
+static volatile uint32_t g_audio_isr_ticks = 0;
+static volatile uint32_t g_audio_played    = 0;
+static volatile uint8_t  g_dac_min         = 255;
+static volatile uint8_t  g_dac_max         = 0;
 
 // IMA-ADPCM standard tables
 static const int16_t IMA_STEP_TABLE[89] = {
@@ -262,7 +269,13 @@ static void loadConfig() {
   g_transport_mode = g_prefs.getUChar("mode", MODE_WIFI);
   int w = g_prefs.getInt("width", 320);
   int h = g_prefs.getInt("height", 240);
+  g_screen_ox = g_prefs.getInt("scr_ox", -12);
+  g_screen_oy = g_prefs.getInt("scr_oy", 0);
   g_prefs.end();
+  if (g_screen_ox < -24) g_screen_ox = -24;
+  if (g_screen_ox > 24) g_screen_ox = 24;
+  if (g_screen_oy < -16) g_screen_oy = -16;
+  if (g_screen_oy > 16) g_screen_oy = 16;
 
   if (g_transport_mode != MODE_WIFI && g_transport_mode != MODE_BT) {
     g_transport_mode = MODE_WIFI;
@@ -296,6 +309,32 @@ static void saveResToNVS(int w, int h) {
   g_prefs.end();
 }
 
+static void saveScreenOffsetToNVS(int ox, int oy) {
+  g_prefs.begin("fgl_cfg", false);
+  g_prefs.putInt("scr_ox", ox);
+  g_prefs.putInt("scr_oy", oy);
+  g_prefs.end();
+}
+
+static void shiftScreen(int dx, int dy) {
+  int new_ox = g_screen_ox + dx;
+  int new_oy = g_screen_oy + dy;
+  if (new_ox < -24) new_ox = -24;
+  if (new_ox > 24) new_ox = 24;
+  if (new_oy < -16) new_oy = -16;
+  if (new_oy > 16) new_oy = 16;
+  int adx = new_ox - g_screen_ox;
+  int ady = new_oy - g_screen_oy;
+  g_screen_ox = new_ox;
+  g_screen_oy = new_oy;
+  saveScreenOffsetToNVS(new_ox, new_oy);
+  if (DisplayController && (adx != 0 || ady != 0)) {
+    xSemaphoreTake(g_vga_mutex, portMAX_DELAY);
+    DisplayController->moveScreen(adx, ady);
+    xSemaphoreGive(g_vga_mutex);
+  }
+}
+
 static void saveWiFiToNVS(const String& ssid, const String& pass) {
   g_prefs.begin("fgl_wifi", false);
   g_prefs.putString("ssid", ssid);
@@ -313,6 +352,7 @@ static inline void IRAM_ATTR writeDirectDAC(uint8_t val) {
 }
 
 void IRAM_ATTR onAudioTimerISR() {
+  g_audio_isr_ticks++;
   uint32_t h = g_audio_head;
   uint32_t t = g_audio_tail;
   uint8_t out_val;
@@ -323,6 +363,9 @@ void IRAM_ATTR onAudioTimerISR() {
     if (t >= g_audio_buf_size) t = 0;
     g_audio_tail = t;
     g_last_dac_val = out_val;
+    g_audio_played++;
+    if (out_val < g_dac_min) g_dac_min = out_val;
+    if (out_val > g_dac_max) g_dac_max = out_val;
   } else {
     // Click-free smooth ramp to midpoint 128 on underrun
     uint8_t prev = g_last_dac_val;
@@ -357,25 +400,26 @@ static void initAudioDAC(uint32_t sampleRate) {
   if (sampleRate < 8000 || sampleRate > 48000) sampleRate = 22050;
   if (g_audio_rate == sampleRate && g_audio_hw_timer != nullptr) return;
 
-  dac_output_enable(DAC_CHANNEL_1);
-  CLEAR_PERI_REG_MASK(SENS_SAR_DAC_CTRL1_REG, SENS_SW_TONE_EN);
-  writeDirectDAC(128);
-
-  if (g_audio_hw_timer != nullptr) {
-    timerAlarmDisable(g_audio_hw_timer);
-    timerDetachInterrupt(g_audio_hw_timer);
-    timerEnd(g_audio_hw_timer);
-    g_audio_hw_timer = nullptr;
-  }
-
-  g_audio_rate = sampleRate;
   // Prescaler 2 -> 80 MHz / 2 = 40 MHz timer clock for sub-0.01% pitch accuracy!
-  g_audio_hw_timer = timerBegin(3, 2, true);
-  timerAttachInterrupt(g_audio_hw_timer, &onAudioTimerISR, true);
   uint64_t ticks = (40000000ULL + (sampleRate / 2)) / sampleRate;
   if (ticks < 800) ticks = 800; // cap at 50 kHz
-  timerAlarmWrite(g_audio_hw_timer, ticks, true);
-  timerAlarmEnable(g_audio_hw_timer);
+
+  if (g_audio_hw_timer == nullptr) {
+    // Full DAC & Timer 3 initialization happens ONCE (safely on Core 1 in setup()).
+    dac_output_enable(DAC_CHANNEL_1);
+    dac_output_voltage(DAC_CHANNEL_1, 128);
+    CLEAR_PERI_REG_MASK(SENS_SAR_DAC_CTRL1_REG, SENS_SW_TONE_EN);
+    CLEAR_PERI_REG_MASK(SENS_SAR_DAC_CTRL2_REG, SENS_DAC_CW_EN1_M);
+    g_audio_rate = sampleRate;
+    g_audio_hw_timer = timerBegin(3, 2, true);
+    timerAttachInterrupt(g_audio_hw_timer, &onAudioTimerISR, true);
+    timerAlarmWrite(g_audio_hw_timer, ticks, true);
+    timerAlarmEnable(g_audio_hw_timer);
+  } else {
+    // Subsequent rate changes from Core 0 update ONLY the alarm period (cross-core safe!).
+    g_audio_rate = sampleRate;
+    timerAlarmWrite(g_audio_hw_timer, ticks, true);
+  }
 }
 
 static inline uint16_t getAudioFillPercent() {
@@ -472,6 +516,9 @@ bool applyResolution(int w, int h) {
 
   xSemaphoreTake(g_vga_mutex, portMAX_DELAY);
   DisplayController->setResolution(QVGA_320x240_60Hz);
+  if (g_screen_ox != 0 || g_screen_oy != 0) {
+    DisplayController->moveScreen(g_screen_ox, g_screen_oy);
+  }
   g_fb_width = DisplayController->getViewPortWidth();
   g_fb_height = DisplayController->getViewPortHeight();
   rebuildColorLUT();
@@ -490,8 +537,8 @@ static void overlayOsdBadge(uint8_t* fb, int w, int h, const char* text) {
   int len = strlen(text);
   int box_w = len * 6 + 10;
   int box_h = 12;
-  int x1 = w - box_w - 4;
-  int y1 = 4;
+  int x1 = w - box_w - 14; // Safe-area inset prevents right-edge monitor overscan clipping
+  int y1 = 6;
   int x2 = x1 + box_w;
   int y2 = y1 + box_h;
   if (x1 < 0 || y2 >= h) return;
@@ -1115,6 +1162,10 @@ static void handlePacket(const PacketHeader& hdr, const uint8_t* payload) {
         ESP.restart();
       } else if (hdr.flags == CTRL_SET_VOLUME) {
         g_audio_vol_scale = (hdr.param1 > 256) ? 256 : hdr.param1;
+      } else if (hdr.flags == CTRL_MOVE_SCREEN) {
+        int dx = (int16_t)hdr.param1;
+        int dy = (int16_t)hdr.param2;
+        shiftScreen(dx, dy);
       }
       break;
     }
@@ -1361,6 +1412,8 @@ static void printInfoJSON() {
   Serial.printf(
     "{\"name\":\"%s\",\"ver\":\"%s\",\"mode\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\","
     "\"rssi\":%d,\"bt_mac\":\"%s\",\"wifi_mac\":\"%s\",\"w\":%d,\"h\":%d,"
+    "\"screen_ox\":%d,\"screen_oy\":%d,\"audio_rate\":%u,\"audio_fill\":%u,"
+    "\"audio_played\":%u,\"audio_isr\":%u,\"dac_min\":%u,\"dac_max\":%u,"
     "\"free_heap_kb\":%u,\"free_psram_kb\":%u,\"audio_buf_kb\":%u,\"streaming\":%s,"
     "\"client\":%s,\"fps\":%.1f}\n",
     BT_DEVICE_NAME, FW_VERSION,
@@ -1368,6 +1421,10 @@ static void printInfoJSON() {
     ip.c_str(), g_wifi_ssid.c_str(), rssi,
     g_bt_mac_str.c_str(), WiFi.macAddress().c_str(),
     g_fb_width, g_fb_height,
+    (int)g_screen_ox, (int)g_screen_oy,
+    (unsigned)g_audio_rate, (unsigned)getAudioFillPercent(),
+    (unsigned)g_audio_played, (unsigned)g_audio_isr_ticks,
+    (unsigned)g_dac_min, (unsigned)g_dac_max,
     (unsigned)(ESP.getFreeHeap() / 1024),
     (unsigned)(ESP.getFreePsram() / 1024),
     (unsigned)(g_audio_buf_size / 1024),
@@ -1428,6 +1485,34 @@ static void handleSerialLine(const String& line) {
       Serial.flush();
     } else {
       Serial.println("ERR SNAP OOM");
+    }
+  } else if (line == "TEST_TONE") {
+    initAudioDAC(22050);
+    g_dac_min = 255;
+    g_dac_max = 0;
+    uint32_t p0 = g_audio_played;
+    uint32_t i0 = g_audio_isr_ticks;
+    int total = 8820; // 0.4s @ 22.05 kHz
+    for (int k = 0; k < total; ++k) {
+      float s = sinf(2.0f * 3.14159265f * 440.0f * (float)k / 22050.0f);
+      uint8_t u = (uint8_t)(128.0f + s * 107.0f);
+      while (((g_audio_head + 1) % g_audio_buf_size) == g_audio_tail) {
+        delay(1);
+      }
+      pushAudioSample(u);
+    }
+    delay(450);
+    Serial.printf("OK TEST_TONE isr=%u played=%u min=%u max=%u\n",
+                  (unsigned)(g_audio_isr_ticks - i0),
+                  (unsigned)(g_audio_played - p0),
+                  (unsigned)g_dac_min, (unsigned)g_dac_max);
+  } else if (line.startsWith("SHIFT ")) {
+    int sp = line.indexOf(' ', 6);
+    if (sp > 6) {
+      int ox = line.substring(6, sp).toInt();
+      int oy = line.substring(sp + 1).toInt();
+      shiftScreen(ox - g_screen_ox, oy - g_screen_oy);
+      Serial.printf("OK SHIFT ox=%d oy=%d\n", (int)g_screen_ox, (int)g_screen_oy);
     }
   } else if (line == "REBOOT") {
     Serial.println("OK REBOOTING");

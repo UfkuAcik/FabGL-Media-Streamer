@@ -13,6 +13,7 @@ import json
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -24,11 +25,10 @@ try:
 except ImportError:
     MSS_AVAILABLE = False
 
-try:
-    import soundcard as sc
-    SOUNDCARD_AVAILABLE = True
-except Exception:
-    SOUNDCARD_AVAILABLE = False
+# NOTE: Never import `soundcard` at module import time!
+# On Windows, importing soundcard calls CoInitializeEx(COINIT_MULTITHREADED) on the
+# calling (Qt main) thread, which deadlocks native STA QFileDialog (IFileOpenDialog).
+# Import it strictly lazily inside the background audio loopback worker thread.
 
 
 class FFmpegProbe:
@@ -324,9 +324,9 @@ class ScreenCaptureSource:
         self.monitor_idx = 1
         self.audio_enabled = False
         self.sample_rate = 22050
+        self.last_rms = 0.0
         self._audio_thread: Optional[threading.Thread] = None
         self._audio_stop = threading.Event()
-        self._audio_q: queue.Queue = queue.Queue(maxsize=40)
         self._audio_buf = np.zeros(0, dtype=np.float32)
         self._audio_lock = threading.Lock()
         self._sct = None
@@ -348,14 +348,8 @@ class ScreenCaptureSource:
         except Exception:
             return [{"index": 1, "label": "Display 1"}]
 
-    def _ensure_sct(self):
-        if self._sct is None and MSS_AVAILABLE:
-            self._sct = mss.mss()
-
-    def start_audio(self, sample_rate: int = 22050):
+    def start_audio(self, sample_rate: int = 22050) -> bool:
         self.stop_audio()
-        if not SOUNDCARD_AVAILABLE:
-            return False
         self.sample_rate = int(sample_rate)
         self._audio_stop.clear()
         with self._audio_lock:
@@ -366,20 +360,42 @@ class ScreenCaptureSource:
         return True
 
     def _loopback_worker(self):
+        """Captures native 48 kHz stereo WASAPI loopback on a dedicated MTA thread."""
         try:
+            import soundcard as sc
             speaker = sc.default_speaker()
             mic = sc.get_microphone(id=str(speaker.name), include_loopback=True)
-            block = max(256, int(self.sample_rate / 30))
-            with mic.recorder(samplerate=self.sample_rate, channels=1, blocksize=block) as rec:
+            cap_sr = 48000
+            block_48k = 1920  # 40 ms chunks
+            with mic.recorder(samplerate=cap_sr, channels=2, blocksize=block_48k) as rec:
                 while not self._audio_stop.is_set():
-                    data = rec.record(numframes=block)
-                    mono = np.ascontiguousarray(data[:, 0] if data.ndim == 2 else data, dtype=np.float32)
+                    data = rec.record(numframes=block_48k)
+                    if data is None or data.size == 0:
+                        continue
+                    if data.ndim == 2 and data.shape[1] >= 2:
+                        mono_48k = (data[:, 0] + data[:, 1]) * 0.5
+                    elif data.ndim == 2:
+                        mono_48k = data[:, 0]
+                    else:
+                        mono_48k = data
+                    mono_48k = np.ascontiguousarray(mono_48k, dtype=np.float32)
+                    if self.sample_rate != cap_sr:
+                        out_len = max(1, int(round(mono_48k.size * self.sample_rate / cap_sr)))
+                        x_old = np.linspace(0.0, 1.0, mono_48k.size, endpoint=False)
+                        x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+                        mono = np.interp(x_new, x_old, mono_48k).astype(np.float32)
+                    else:
+                        mono = mono_48k
+                    self.last_rms = float(np.sqrt(np.mean(mono * mono)))
                     with self._audio_lock:
-                        if self._audio_buf.size > self.sample_rate:
-                            self._audio_buf = self._audio_buf[-block * 2:]
+                        # Keep at most ~0.6s buffered so latency stays super tight
+                        max_keep = int(self.sample_rate * 0.6)
+                        if self._audio_buf.size > max_keep:
+                            self._audio_buf = self._audio_buf[-(max_keep // 2):]
                         self._audio_buf = np.concatenate((self._audio_buf, mono))
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[WASAPI Loopback] {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            self.audio_enabled = False
 
     def read_audio_samples(self, num_samples: int) -> np.ndarray:
         with self._audio_lock:
@@ -397,24 +413,22 @@ class ScreenCaptureSource:
     def stop_audio(self):
         self._audio_stop.set()
         if self._audio_thread and self._audio_thread.is_alive():
-            self._audio_thread.join(timeout=0.5)
+            self._audio_thread.join(timeout=0.6)
         self._audio_thread = None
         self.audio_enabled = False
+        self.last_rms = 0.0
 
-    def capture_frame(
+    def capture_with_sct(
         self,
+        sct,
         target_w: int = 320,
         target_h: int = 240,
         aspect_mode: str = "fit",
     ) -> Tuple[Optional[bytes], int, int]:
-        if not MSS_AVAILABLE:
-            return None, 0, 0
         try:
-            self._ensure_sct()
-            mons = self._sct.monitors
+            mons = sct.monitors
             idx = self.monitor_idx if 0 <= self.monitor_idx < len(mons) else (1 if len(mons) > 1 else 0)
-            shot = self._sct.grab(mons[idx])
-            # Convert BGRA -> RGB and resize cleanly with Pillow
+            shot = sct.grab(mons[idx])
             from PIL import Image
             img = Image.frombytes("RGB", (shot.width, shot.height), shot.bgra, "raw", "BGRX")
             if shot.width != target_w or shot.height != target_h:
@@ -438,8 +452,21 @@ class ScreenCaptureSource:
                     canvas.paste(img, ((target_w - img.width) // 2, (target_h - img.height) // 2))
                     img = canvas
             return img.tobytes(), target_w, target_h
-        except Exception:
+        except Exception as e:
+            print(f"[ScreenCapture] {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             return None, 0, 0
+
+    def capture_frame(
+        self,
+        target_w: int = 320,
+        target_h: int = 240,
+        aspect_mode: str = "fit",
+    ) -> Tuple[Optional[bytes], int, int]:
+        if not MSS_AVAILABLE:
+            return None, 0, 0
+        if self._sct is None:
+            self._sct = mss.mss()
+        return self.capture_with_sct(self._sct, target_w, target_h, aspect_mode)
 
     def close(self):
         self.stop_audio()

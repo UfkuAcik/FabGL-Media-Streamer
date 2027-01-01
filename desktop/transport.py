@@ -10,6 +10,7 @@ Supports:
 
 import json
 import queue
+import select
 import socket
 import struct
 import threading
@@ -20,6 +21,7 @@ import serial
 import serial.tools.list_ports
 
 from desktop.protocol import (
+    CTRL_MOVE_SCREEN,
     CTRL_SET_MODE,
     CTRL_SET_OSD,
     CTRL_SET_RES,
@@ -45,12 +47,17 @@ def _read_exact_sock(sock: socket.socket, count: int, stop_event: threading.Even
     buf = bytearray()
     while len(buf) < count and not stop_event.is_set():
         try:
+            rlist, _, _ = select.select([sock], [], [], 0.25)
+            if not rlist:
+                continue
             chunk = sock.recv(count - len(buf))
             if not chunk:
                 return None
             buf.extend(chunk)
         except socket.timeout:
             continue
+        except OSError:
+            return None
         except Exception:
             return None
     return bytes(buf) if len(buf) == count else None
@@ -305,7 +312,9 @@ class StreamTransport:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
             s.settimeout(timeout)
             s.connect((ip, port))
-            s.settimeout(0.5)
+            # Keep a generous sendall() timeout so Wi-Fi jitter spikes never drop the stream!
+            # The RX loop uses select.select() with 0.25s timeout for clean shutdown.
+            s.settimeout(10.0)
             self._sock = s
             self.mode = MODE_WIFI
             self.is_connected = True
@@ -326,7 +335,7 @@ class StreamTransport:
             s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
             s.settimeout(timeout)
             s.connect((mac, channel))
-            s.settimeout(0.5)
+            s.settimeout(10.0)
             self._sock = s
             self.mode = MODE_BT
             self.is_connected = True
@@ -476,6 +485,9 @@ class StreamTransport:
 
     def set_hw_volume(self, scale_0_256: int) -> bool:
         return self.send_control(CTRL_SET_VOLUME, max(0, min(256, scale_0_256)), 0)
+
+    def move_screen(self, dx: int, dy: int = 0) -> bool:
+        return self.send_control(CTRL_MOVE_SCREEN, int(dx) & 0xFFFF, int(dy) & 0xFFFF)
 
     def send_reset(self) -> bool:
         return self.send_raw(pack_reset_packet())
