@@ -3,7 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# C / C++ / Arduino build artifacts
+# C / C++ / Arduino / PlatformIO build artifacts
 *.o
 *.d
 *.bin
@@ -12,6 +12,12 @@ __pycache__/
 build/
 .arduino/
 .pio/
+firmware/.pio/
+
+# Keep prebuilt flasher binaries and manifest
+!firmware/prebuilt/
+!firmware/prebuilt/*.bin
+!firmware/prebuilt/*.json
 
 # Environments & Virtual Environments
 .env
@@ -34,3 +40,4 @@ desktop.ini
 
 # Logs & Temporary Files
 *.log
+tools/_tmp_*
