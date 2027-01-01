@@ -1,2 +1,2 @@
-"""Olimex ESP32-SBC-FabGL Media Streamer v2.0 Desktop Package."""
-__version__ = "2.0.0"
+"""Olimex ESP32-SBC-FabGL Media Streamer Desktop Package."""
+__version__ = "1.0"

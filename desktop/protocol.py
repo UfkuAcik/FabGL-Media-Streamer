@@ -1,5 +1,5 @@
 """
-Binary Protocol v2.0 ('FGL2') & Fast Vectorized Media Encoders
+Binary Protocol ('FGL2') & Fast Vectorized Media Encoders
 ===============================================================
 Supports:
   - 6-bit lossless RGB222 packing (4 pixels -> 3 bytes, -25% bandwidth)

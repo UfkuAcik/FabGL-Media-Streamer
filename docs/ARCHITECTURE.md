@@ -1,10 +1,10 @@
-# Architecture & Technical Specification (v2.0)
+# Architecture & Technical Specification
 
-This document details the binary wire protocol, ESP32 memory layout, GPU GLSL DSP pipeline, and audio DAC subsystem of **Olimex ESP32-SBC-FabGL Media Streamer v2.0**.
+This document details the binary wire protocol, ESP32 memory layout, GPU GLSL DSP pipeline, and audio DAC subsystem of **Olimex ESP32-SBC-FabGL Media Streamer**.
 
 ---
 
-## 1. Binary Wire Protocol v2.0 (`FGL2`)
+## 1. Binary Wire Protocol (`FGL2`)
 
 Every control/video packet on both **Wi-Fi TCP (`:5555`)** and **Bluetooth Classic SPP (`FabGL-Streamer`)** starts with a fixed **14-byte little-endian packed header**. In Wi-Fi mode, audio packets travel over a dedicated **UDP port `:5557`** (unfragmented 25 ms datagrams) to eliminate TCP head-of-line blocking behind large video frames:
 
@@ -43,7 +43,7 @@ struct PacketHeader {
 
 Broadcast `FGL_DISCOVER` to UDP port `5556`. In Wi-Fi mode the ESP32 replies with JSON:
 ```json
-{"name":"FabGL-Streamer","ip":"192.168.1.x","port":5555,"mac":"...","mode":"wifi","w":320,"h":240,"ver":"2.0.0"}
+{"name":"FabGL-Streamer","ip":"192.168.1.x","port":5555,"mac":"...","mode":"wifi","w":320,"h":240,"ver":"1.0"}
 ```
 
 ### USB Serial Control Interface (`115200 baud`)
@@ -60,7 +60,7 @@ Broadcast `FGL_DISCOVER` to UDP port `5556`. In Wi-Fi mode the ESP32 replies wit
 
 The ESP32-D0WD-V3 has a strict `IRAM0` code ceiling and limited contiguous DMA-capable internal SRAM. Linking **both** `WiFi`, `BluetoothSerial` (Bluedroid Classic SPP), and stock `fabgl::VGAController` overflowed `iram0_0_seg` by 3,388 bytes because `vgacontroller.cpp.o` alone places **8,389 bytes** of VSync-ISR 2D vector drawing primitives into IRAM.
 
-### Engineering Solutions in v2.0
+### Key Engineering Solutions
 
 1. **`StreamVGAController : public fabgl::VGABaseController`**
    - Keeps FabGL's hardware I2S1 DMA VGA signal generation while dead-stripping `vgacontroller.cpp.o`.

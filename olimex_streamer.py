@@ -1,4 +1,4 @@
-"""Entrypoint for Olimex ESP32-SBC-FabGL Media Streamer v2.0."""
+"""Entrypoint for Olimex ESP32-SBC-FabGL Media Streamer."""
 
 import os
 import sys

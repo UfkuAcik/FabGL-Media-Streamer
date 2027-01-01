@@ -5,7 +5,7 @@ All measurements below were captured **directly on physical hardware** — zero 
 ## Test Bench Configuration
 
 - **Receiver Board**: Olimex ESP32-SBC-FabGL Rev B (`ESP32-D0WD-V3 rev 3.0`, 240 MHz Dual Core, 4 MB Flash, 8 MB PSRAM)
-- **Firmware**: v2.0.0 unified Wi-Fi + Bluetooth Classic SPP (`Flash 50.5%`, `Static RAM 18.7%`)
+- **Firmware**: Unified Wi-Fi + Bluetooth Classic SPP (`Flash 50.7%`, `Static RAM 19.2%`)
 - **Host PC**: Windows 11/10, Python 3.11.9, **NVIDIA GeForce GTX 1070** (ModernGL OpenGL 3.3.0), FFmpeg 8.1.1
 - **Wi-Fi Network**: 2.4 GHz 802.11n (Channel 6, `-24` to `-27 dBm` RSSI)
 - **Bluetooth Link**: Classic SPP RFCOMM (native Windows `AF_BLUETOOTH` socket, direct connect)
@@ -17,9 +17,9 @@ All measurements below were captured **directly on physical hardware** — zero 
 
 | Transport | Payload Codec | Frame Size | Measured TX FPS | ESP32 FPS | Throughput |
 |---|---|---|---|---|---|
-| **Wi-Fi 802.11n (v2.0 initial)** | `PACK6` | `57.6 KB` | `6.0 FPS` | `5.9 FPS` | `2,721 kbps` (`2.79 Mbps`) |
-| **Wi-Fi 802.11n (v2.0 SRAM RX + HT40)** | `PACK6` | `57.6 KB` | **`7.1 FPS`** | `6.0 FPS` | **`3,202 kbps` (`3.28 Mbps`, +18%)** |
-| **Wi-Fi 802.11n (v2.0 initial)** | `RAW8` | `76.8 KB` | `4.8 FPS` | `5.4 FPS` | `2,883 kbps` (`2.95 Mbps`) |
+| **Wi-Fi 802.11n (initial)** | `PACK6` | `57.6 KB` | `6.0 FPS` | `5.9 FPS` | `2,721 kbps` (`2.79 Mbps`) |
+| **Wi-Fi 802.11n (SRAM RX + HT40)** | `PACK6` | `57.6 KB` | **`7.1 FPS`** | `6.0 FPS` | **`3,202 kbps` (`3.28 Mbps`, +18%)** |
+| **Wi-Fi 802.11n (initial)** | `RAW8` | `76.8 KB` | `4.8 FPS` | `5.4 FPS` | `2,883 kbps` (`2.95 Mbps`) |
 | **Bluetooth Classic SPP (128 KB PSRAM ring)** | `HALF_PACK6` + ADPCM | `14.4 KB` | **`8.70 FPS`** | **`8.66 FPS`** | **`1,035.2 kbps` (`1.01 Mbps`, 0 drops)** |
 
 ---

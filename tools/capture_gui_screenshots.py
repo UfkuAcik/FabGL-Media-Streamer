@@ -93,8 +93,8 @@ def main():
     dlg = FlashDialog(win)
     dlg.progress.setValue(0)
     dlg.log_box.setPlainText(
-        "Ready to flash Olimex ESP32-SBC-FabGL v2.0 (Wi-Fi + Bluetooth SPP).\n"
-        "Select your USB COM port above and click 'Quick Flash (Prebuilt v2.0)'\n"
+        "Ready to flash Olimex ESP32-SBC-FabGL (Wi-Fi + Bluetooth SPP).\n"
+        "Select your USB COM port above and click 'Quick Flash (Prebuilt)'\n"
         "or 'Build & Flash (PlatformIO)' to compile from source."
     )
     dlg.show()

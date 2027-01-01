@@ -514,8 +514,12 @@ class StreamTransport:
     def set_hw_volume(self, scale_0_256: int) -> bool:
         return self.send_control(CTRL_SET_VOLUME, max(0, min(256, scale_0_256)), 0)
 
+    def set_screen_offset(self, ox: int, oy: int = 0) -> bool:
+        """Set absolute VGA horizontal/vertical offset (persisted in ESP32 NVS)."""
+        return self.send_control(CTRL_MOVE_SCREEN, int(ox) & 0xFFFF, int(oy) & 0xFFFF)
+
     def move_screen(self, dx: int, dy: int = 0) -> bool:
-        return self.send_control(CTRL_MOVE_SCREEN, int(dx) & 0xFFFF, int(dy) & 0xFFFF)
+        return self.set_screen_offset(dx, dy)
 
     def send_reset(self) -> bool:
         return self.send_raw(pack_reset_packet())

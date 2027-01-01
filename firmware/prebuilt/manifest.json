@@ -1,6 +1,6 @@
 {
   "name": "Olimex ESP32-SBC-FabGL Media Streamer",
-  "version": "2.0.0",
+  "version": "1.0",
   "chip": "esp32",
   "flash_mode": "dio",
   "flash_freq": "40m",
@@ -27,8 +27,8 @@
     {
       "offset": "0x10000",
       "file": "firmware.bin",
-      "size": 1601664,
-      "sha256": "0491bfb8d94d56adb20a80f6e0c21863d0a422d8cd78d7e88034309f50ff959a"
+      "size": 1603952,
+      "sha256": "e409bd23bf53bc1896276ca45722d79d9cb53863bb6b3a354faae0c7515508bc"
     }
   ]
 }

@@ -261,8 +261,8 @@ class FFmpegMediaSource:
         except Exception:
             return None
 
-    def read_audio_samples(self, num_samples: int, wait_ms: float = 0.0) -> Tuple[np.ndarray, bool]:
-        """Read exact number of float32 mono samples. Returns (array, eof)."""
+    def read_audio_samples(self, num_samples: int, wait_ms: float = 0.0, strict: bool = False) -> Tuple[Optional[np.ndarray], bool]:
+        """Read exact number of float32 mono samples. Returns (array_or_None, eof)."""
         need_bytes = num_samples * 4
         deadline = time.time() + (wait_ms / 1000.0)
         while True:
@@ -286,6 +286,9 @@ class FFmpegMediaSource:
                         return out, False
                 return np.zeros(num_samples, dtype=np.float32), True
             if time.time() >= deadline:
+                if strict:
+                    # Do NOT zero-pad partial audio chunks while decoder is still alive!
+                    return None, False
                 # Return partial or silence without blocking video
                 with self.audio_lock:
                     aligned = (len(self.audio_buf) // 4) * 4
@@ -366,7 +369,7 @@ class ScreenCaptureSource:
             speaker = sc.default_speaker()
             mic = sc.get_microphone(id=str(speaker.name), include_loopback=True)
             cap_sr = 48000
-            block_48k = 1920  # 40 ms chunks
+            block_48k = 960  # 20 ms chunks for low-jitter continuous audio
             with mic.recorder(samplerate=cap_sr, channels=2, blocksize=block_48k) as rec:
                 while not self._audio_stop.is_set():
                     data = rec.record(numframes=block_48k)
@@ -388,8 +391,8 @@ class ScreenCaptureSource:
                         mono = mono_48k
                     self.last_rms = float(np.sqrt(np.mean(mono * mono)))
                     with self._audio_lock:
-                        # Keep at most ~0.6s buffered so latency stays super tight
-                        max_keep = int(self.sample_rate * 0.6)
+                        # Keep at most ~0.8s buffered so latency stays super tight without drops
+                        max_keep = int(self.sample_rate * 0.8)
                         if self._audio_buf.size > max_keep:
                             self._audio_buf = self._audio_buf[-(max_keep // 2):]
                         self._audio_buf = np.concatenate((self._audio_buf, mono))
@@ -397,12 +400,15 @@ class ScreenCaptureSource:
             print(f"[WASAPI Loopback] {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             self.audio_enabled = False
 
-    def read_audio_samples(self, num_samples: int) -> np.ndarray:
+    def read_audio_samples(self, num_samples: int, strict: bool = False) -> Optional[np.ndarray]:
         with self._audio_lock:
             if self._audio_buf.size >= num_samples:
                 out = self._audio_buf[:num_samples].copy()
                 self._audio_buf = self._audio_buf[num_samples:]
                 return out
+            if strict:
+                # Never punch a silence hole into an active syllable!
+                return None
             if self._audio_buf.size > 0:
                 out = np.zeros(num_samples, dtype=np.float32)
                 out[:self._audio_buf.size] = self._audio_buf

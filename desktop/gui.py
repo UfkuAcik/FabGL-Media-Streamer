@@ -1,6 +1,6 @@
 """
-Olimex ESP32-SBC-FabGL Media Streamer v2.0 — PySide6 Desktop GUI
-================================================================
+Olimex ESP32-SBC-FabGL Media Streamer — PySide6 Desktop GUI
+===========================================================
 Clean, modern dark-theme workstation GUI supporting:
   - Dual Wireless Transport: Wi-Fi TCP (with UDP Auto-Discovery) & Bluetooth Classic SPP
   - 3 Media Modes: Video File, Audio File (with live VGA Visualizer), Live Desktop (+ WASAPI Audio)
@@ -18,7 +18,7 @@ import time
 from typing import Dict, Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal, Slot, QThread
+from PySide6.QtCore import QSettings, Qt, QTimer, Signal, Slot, QThread
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
@@ -361,7 +361,7 @@ class FlashDialog(QDialog):
         layout.addLayout(form)
 
         method_row = QHBoxLayout()
-        self.quick_btn = QPushButton("⚡ Quick Flash (Prebuilt v2.0)")
+        self.quick_btn = QPushButton("⚡ Quick Flash (Prebuilt)")
         self.quick_btn.setObjectName("flashBtn")
         self.quick_btn.setEnabled(has_prebuilt_firmware())
         self.quick_btn.clicked.connect(lambda: self._start_flash(False))
@@ -382,7 +382,7 @@ class FlashDialog(QDialog):
         layout.addWidget(self.log_box, 1)
 
         info_parts = []
-        info_parts.append("Prebuilt v2.0: READY" if has_prebuilt_firmware() else "Prebuilt v2.0: missing")
+        info_parts.append("Prebuilt Firmware: READY" if has_prebuilt_firmware() else "Prebuilt Firmware: missing")
         info_parts.append("PlatformIO: READY" if has_platformio() else "PlatformIO: not installed")
         layout.addWidget(QLabel(" | ".join(info_parts)))
 
@@ -472,7 +472,7 @@ class VideoStreamerApp(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Olimex ESP32-SBC-FabGL Media Streamer v2.0 (Wi-Fi + Bluetooth)")
+        self.setWindowTitle("Olimex ESP32-SBC-FabGL Media Streamer (Wi-Fi + Bluetooth)")
         self.resize(1240, 840)
         self.setStyleSheet(STYLESHEET)
         self.setAcceptDrops(True)
@@ -526,6 +526,9 @@ class VideoStreamerApp(QMainWindow):
         self._pause_ev = threading.Event()
         self._pause_ev.set()
         self._worker: Optional[threading.Thread] = None
+        self._settings = QSettings("FabGLMediaStreamer", "DesktopGUI")
+        self.screen_step = max(-16, min(8, int(self._settings.value("vga/locate_step", 0))))
+        self._cleanup_thread: Optional[threading.Thread] = None
         self._audio_pump: Optional[threading.Thread] = None
         self._audio_reset_ev = threading.Event()
         self._latest_viz_audio = np.zeros(256, dtype=np.float32)
@@ -825,22 +828,22 @@ class VideoStreamerApp(QMainWindow):
         btn_row.addWidget(self.buzzer_boost_btn)
 
         btn_row.addSpacing(6)
-        btn_row.addWidget(QLabel("VGA:"))
+        btn_row.addWidget(QLabel('Locate "FabGL Screen":'))
         self.vga_left_btn = QPushButton("◀")
-        self.vga_left_btn.setFixedWidth(30)
-        self.vga_left_btn.setStyleSheet("padding: 3px 4px;")
-        self.vga_left_btn.setToolTip("Shift VGA image left (saved to ESP32 NVS)")
-        self.vga_left_btn.clicked.connect(lambda: self._shift_vga(-4))
-        self.vga_reset_btn = QPushButton("0")
-        self.vga_reset_btn.setFixedWidth(26)
+        self.vga_left_btn.setFixedWidth(28)
+        self.vga_left_btn.setStyleSheet("padding: 3px 2px;")
+        self.vga_left_btn.setToolTip('Shift "FabGL Screen" left by 1 step (-2 px, saved automatically)')
+        self.vga_left_btn.clicked.connect(lambda: self._adjust_screen_step(-1))
+        self.vga_reset_btn = QPushButton(self._fmt_screen_step(self.screen_step))
+        self.vga_reset_btn.setFixedWidth(36)
         self.vga_reset_btn.setStyleSheet("padding: 3px 2px;")
-        self.vga_reset_btn.setToolTip("Reset VGA horizontal offset to 0 (saved to ESP32 NVS)")
-        self.vga_reset_btn.clicked.connect(lambda: self._shift_vga(0))
+        self.vga_reset_btn.setToolTip('Current horizontal step (click to reset to 0)')
+        self.vga_reset_btn.clicked.connect(lambda: self._adjust_screen_step(0, reset=True))
         self.vga_right_btn = QPushButton("▶")
-        self.vga_right_btn.setFixedWidth(30)
-        self.vga_right_btn.setStyleSheet("padding: 3px 4px;")
-        self.vga_right_btn.setToolTip("Shift VGA image right (saved to ESP32 NVS)")
-        self.vga_right_btn.clicked.connect(lambda: self._shift_vga(4))
+        self.vga_right_btn.setFixedWidth(28)
+        self.vga_right_btn.setStyleSheet("padding: 3px 2px;")
+        self.vga_right_btn.setToolTip('Shift "FabGL Screen" right by 1 step (+2 px, saved automatically)')
+        self.vga_right_btn.clicked.connect(lambda: self._adjust_screen_step(1))
         btn_row.addWidget(self.vga_left_btn)
         btn_row.addWidget(self.vga_reset_btn)
         btn_row.addWidget(self.vga_right_btn)
@@ -940,7 +943,7 @@ class VideoStreamerApp(QMainWindow):
 
         self.play_btn.clicked.connect(self._play)
         self.pause_btn.clicked.connect(self._toggle_pause)
-        self.stop_btn.clicked.connect(self._stop)
+        self.stop_btn.clicked.connect(lambda: self._stop(send_reset=True))
         self.seek_slider.sliderMoved.connect(self._seek)
         self.osd_chk.toggled.connect(self._on_osd_toggle)
         self.mute_chk.toggled.connect(self._sync_audio_vars)
@@ -1005,6 +1008,8 @@ class VideoStreamerApp(QMainWindow):
             self.audio_profile_combo.setCurrentIndex(1)
             self.audio_only_rate_combo.setCurrentIndex(0)
             self.desk_fps_combo.setCurrentIndex(4)
+        tname = "Bluetooth Classic SPP" if mode == MODE_BT else "Wi-Fi 2.4 GHz"
+        self.switch_mode_btn.setToolTip(f"Switch Olimex ESP32 board to {tname} mode and reboot")
         self._sync_profile_vars()
 
     def _set_media_mode(self, mode: int):
@@ -1184,6 +1189,7 @@ class VideoStreamerApp(QMainWindow):
             self.conn_lbl.setStyleSheet("color: #34d399; font-weight: bold;")
             self.connect_btn.setText("Disconnect")
             self.transport.set_osd(self.osd_enabled)
+            self.transport.set_screen_offset(self.screen_step * 2, 0)
         else:
             self.conn_lbl.setText("● Offline")
             self.conn_lbl.setStyleSheet("color: #f87171; font-weight: bold;")
@@ -1193,33 +1199,69 @@ class VideoStreamerApp(QMainWindow):
                 self._stop(send_reset=False)
         self.status_bar.showMessage(msg)
 
-    def _shift_vga(self, dx: int):
+    @staticmethod
+    def _fmt_screen_step(step: int) -> str:
+        return f"{step:+d}" if step != 0 else "0"
+
+    def _adjust_screen_step(self, delta: int, reset: bool = False):
+        new_step = 0 if reset else max(-16, min(8, self.screen_step + delta))
+        self.screen_step = new_step
+        self._settings.setValue("vga/locate_step", self.screen_step)
+        self.vga_reset_btn.setText(self._fmt_screen_step(self.screen_step))
+        px = self.screen_step * 2
         if self.transport.is_connected:
-            self.transport.move_screen(dx, 0)
-            if dx == 0:
-                self.status_bar.showMessage("Reset VGA horizontal offset to 0 (saved to NVS)")
-            else:
-                self.status_bar.showMessage(f"Shifted VGA screen horizontally by {dx:+d} px (saved to NVS)")
+            self.transport.set_screen_offset(px, 0)
+            self.status_bar.showMessage(
+                f'Locate "FabGL Screen": {self._fmt_screen_step(self.screen_step)} ({px:+d} px, saved)'
+            )
         else:
-            self.status_bar.showMessage("Connect to ESP32 first to adjust VGA horizontal position.")
+            self.status_bar.showMessage(
+                f'Locate "FabGL Screen": {self._fmt_screen_step(self.screen_step)} ({px:+d} px, saved — applies on connect)'
+            )
 
     def _switch_board_mode(self):
-        target_mode = MODE_BT if self.transport_mode == MODE_WIFI else MODE_WIFI
-        name = "Bluetooth Classic SPP" if target_mode == MODE_BT else "Wi-Fi TCP"
-        if QMessageBox.question(self, "Switch Board Mode", f"Reboot Olimex ESP32 into {name} mode?") != QMessageBox.Yes:
-            return
+        target_mode = self.transport_mode
+        name = "Bluetooth Classic SPP" if target_mode == MODE_BT else "Wi-Fi 2.4 GHz"
+
+        # Detect current board mode via active link or USB serial INFO
+        current_mode: Optional[int] = None
+        usb_port: Optional[str] = None
         if self.transport.is_connected:
-            self.transport.set_board_mode(target_mode)
-            self.transport.disconnect()
-            self._set_transport_mode(target_mode)
-            self.status_bar.showMessage(f"Rebooting board into {name} mode...")
-            return
+            current_mode = self.transport.mode
         for p in list_serial_ports():
             if p["is_esp_usb"]:
-                if SerialDeviceHelper(p["device"]).set_mode(target_mode):
-                    self._set_transport_mode(target_mode)
-                    self.status_bar.showMessage(f"Sent mode switch via {p['device']} -> rebooting into {name} mode.")
-                    return
+                usb_port = p["device"]
+                if current_mode is None:
+                    info = SerialDeviceHelper(usb_port).get_info()
+                    if info and info.get("mode"):
+                        current_mode = MODE_BT if info["mode"] == "bt" else MODE_WIFI
+                break
+
+        if current_mode is not None and current_mode == target_mode:
+            msg = (
+                f"Olimex ESP32 is already in {name} mode.\n\n"
+                f"Select the other mode on the left toggle (Wi-Fi / Bluetooth) to switch, "
+                f"or click Yes to reboot into {name} anyway."
+            )
+            if QMessageBox.question(self, "Mode Select", msg) != QMessageBox.Yes:
+                return
+        else:
+            if QMessageBox.question(
+                self, "Mode Select", f"Apply selected mode ({name}) to Olimex ESP32 board and reboot?"
+            ) != QMessageBox.Yes:
+                return
+
+        if self.transport.is_connected:
+            if self.is_playing:
+                self._stop(send_reset=False)
+            self.transport.set_board_mode(target_mode)
+            self.transport.disconnect()
+            self._on_conn_changed(False, f"Rebooting board into {name} mode...")
+            return
+        if usb_port:
+            if SerialDeviceHelper(usb_port).set_mode(target_mode):
+                self.status_bar.showMessage(f"Sent mode switch via {usb_port} -> rebooting into {name} mode.")
+                return
         QMessageBox.warning(self, "No Device", "Connect over Wi-Fi/BT or plug in USB to switch board mode.")
 
     def _on_osd_toggle(self, enabled: bool):
@@ -1288,6 +1330,8 @@ class VideoStreamerApp(QMainWindow):
             if self.is_paused:
                 self._toggle_pause()
             return
+        if self._cleanup_thread and self._cleanup_thread.is_alive():
+            self._cleanup_thread.join(timeout=0.5)
         self._sync_profile_vars()
         self._sync_audio_vars()
         self._sync_dsp_vars()
@@ -1327,26 +1371,37 @@ class VideoStreamerApp(QMainWindow):
             self.pause_btn.setText("▶ Resume")
 
     def _stop(self, send_reset: bool = True):
+        # Immediately update UI and signal workers to halt (zero Qt main-thread freeze!)
         self.is_playing = False
         self.is_paused = False
         self._stop_ev.set()
         self._pause_ev.set()
-        if self._audio_pump and self._audio_pump.is_alive():
-            self._audio_pump.join(timeout=1.0)
-        self._audio_pump = None
-        if self._worker and self._worker.is_alive():
-            self._worker.join(timeout=1.5)
-        self._worker = None
-        self.media.close()
-        self.screen_cap.stop_audio()
         self.audio_level_pct = 0
         self.vu_bar.setValue(0)
         self.play_btn.setEnabled(True)
         self.pause_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
         self.pause_btn.setText("⏸ Pause")
-        if send_reset and self.transport.is_connected:
-            self.transport.send_reset()
+
+        old_pump = self._audio_pump
+        old_worker = self._worker
+        self._audio_pump = None
+        self._worker = None
+
+        # Immediately kill pipes / audio capture to unblock any waiting reads
+        self.media.close()
+        self.screen_cap.stop_audio()
+
+        def _finish_cleanup():
+            if old_pump and old_pump.is_alive():
+                old_pump.join(timeout=0.8)
+            if old_worker and old_worker.is_alive():
+                old_worker.join(timeout=1.0)
+            if send_reset and self.transport.is_connected and not self.is_playing:
+                self.transport.send_reset()
+
+        self._cleanup_thread = threading.Thread(target=_finish_cleanup, daemon=True)
+        self._cleanup_thread.start()
 
     def _seek(self, val: int):
         if self.media_duration > 0:
@@ -1398,26 +1453,35 @@ class VideoStreamerApp(QMainWindow):
 
     def _audio_pump_loop(self, is_desktop: bool, sr: int, adpcm: bool, is_audio_only: bool = False):
         """
-        Dedicated 25 ms wall-clock UDP audio pump decoupled from video FPS.
-        Each 25 ms packet fits in a single unfragmented UDP datagram (<1400 B),
-        completely eliminating TCP video head-of-line blocking and audio stutter!
+        Dedicated wall-clock UDP audio pump decoupled from video FPS.
+        - Uses strict non-zero-padded reads so syllables never get silence-punched or repeated.
+        - Starts the pacing clock strictly AFTER prefill finishes (prevents startup burst overflow).
+        - Uses 25 ms unfragmented UDP packets in Wi-Fi mode (20 ms in BT mode).
         """
         audio_dsp = AudioDspEngine(sr)
-        chunk_s = 0.025
+        is_bt = (self.transport_mode == MODE_BT)
+        chunk_s = 0.020 if is_bt else 0.025
         chunk_samples = max(256, int(round(sr * chunk_s)))
-        prefill_chunks = 14  # ~350 ms startup cushion (~35-45% of 32 KB SRAM ring)
-        t0 = time.perf_counter()
-        sent_samples = 0
+        prefill_chunks = 5 if is_bt else 12  # ~100 ms in BT (4 KB ring), ~300 ms in Wi-Fi (32 KB ring)
 
-        # Initial prefill so audio starts immediately without underrun
-        for _ in range(prefill_chunks):
-            if self._stop_ev.is_set() or not self._pause_ev.is_set():
-                break
+        # 1. Strict startup prefill (skip None reads cleanly while decoder/WASAPI spins up)
+        filled = 0
+        prefill_deadline = time.perf_counter() + 2.0
+        while filled < prefill_chunks and not self._stop_ev.is_set() and time.perf_counter() < prefill_deadline:
+            if not self._pause_ev.is_set():
+                time.sleep(0.01)
+                continue
             if is_desktop:
-                f32 = self.screen_cap.read_audio_samples(chunk_samples)
+                f32 = self.screen_cap.read_audio_samples(chunk_samples, strict=True)
                 eof = False
             else:
-                f32, eof = self.media.read_audio_samples(chunk_samples, wait_ms=20.0)
+                f32, eof = self.media.read_audio_samples(chunk_samples, wait_ms=20.0, strict=True)
+            if f32 is None:
+                if is_audio_only and eof:
+                    self.media_ended.emit()
+                    return
+                time.sleep(0.005)
+                continue
             audio_dsp.set_params(
                 sr, self.volume, self.audio_mute, self.noise_shaping,
                 self.bass_db, self.mid_db, self.treble_db,
@@ -1429,10 +1493,14 @@ class VideoStreamerApp(QMainWindow):
             apkt = pack_audio_adpcm_packet(pcm_i16, sr) if adpcm else pack_audio_pcm8_packet(pcm_u8, sr)
             if self.transport.is_connected:
                 self.transport.send_audio(apkt)
-            sent_samples += chunk_samples
+            filled += 1
             if is_audio_only and eof:
                 self.media_ended.emit()
-                break
+                return
+
+        # 2. Anchor pacing clock STRICTLY AFTER prefill completes (zero burst debt!)
+        t0 = time.perf_counter()
+        sent_samples = 0
 
         while not self._stop_ev.is_set():
             self._pause_ev.wait()
@@ -1445,33 +1513,42 @@ class VideoStreamerApp(QMainWindow):
                 sent_samples = 0
                 continue
 
-            # Closed-loop telemetry regulation keeps Wi-Fi ring buffer rock-steady (30-60%)
-            elapsed = time.perf_counter() - t0
-            if self.transport.is_connected and self.transport.mode == MODE_WIFI:
+            # Closed-loop telemetry regulation keeps ring buffer rock-steady without bursts
+            if self.transport.is_connected:
                 fill = self.transport.telemetry.audio_fill_pct
-                if fill > 68:
+                high_mark = 60 if is_bt else 65
+                if fill > high_mark:
                     time.sleep(0.015)
                     t0 += 0.015
                     continue
-                if elapsed > 1.0 and 0 <= fill < 20:
-                    # Gentle catch-up cushion if Wi-Fi jitter briefly drained buffer
-                    t0 -= 0.012
-                    elapsed = time.perf_counter() - t0
+                if not is_bt and (time.perf_counter() - t0) > 1.0 and 0 <= fill < 20:
+                    t0 -= 0.008
 
-            target_samples = int(round(elapsed * sr)) + (chunk_samples * prefill_chunks)
+            elapsed = time.perf_counter() - t0
+            target_samples = int(round(elapsed * sr))
             need = target_samples - sent_samples
-            if need < chunk_samples // 2:
-                time.sleep(0.008)
+            if need < chunk_samples:
+                time.sleep(0.005)
                 continue
-            # Cap single UDP audio packet size to avoid IP fragmentation (<1400 B)
-            if need > chunk_samples:
-                need = chunk_samples
+            if need > chunk_samples * 3:
+                # Re-anchor cleanly after pause/stall instead of bursting 4x real-time!
+                t0 = time.perf_counter()
+                sent_samples = 0
 
             if is_desktop:
-                f32 = self.screen_cap.read_audio_samples(need)
+                f32 = self.screen_cap.read_audio_samples(chunk_samples, strict=True)
                 eof = False
             else:
-                f32, eof = self.media.read_audio_samples(need, wait_ms=15.0)
+                f32, eof = self.media.read_audio_samples(chunk_samples, wait_ms=20.0, strict=True)
+            if f32 is None:
+                if is_audio_only and eof:
+                    self.media_ended.emit()
+                    time.sleep(0.15)
+                    if self._stop_ev.is_set():
+                        break
+                    continue
+                time.sleep(0.004)
+                continue
             if is_audio_only and eof:
                 self.media_ended.emit()
                 time.sleep(0.15)
@@ -1489,8 +1566,8 @@ class VideoStreamerApp(QMainWindow):
             apkt = pack_audio_adpcm_packet(pcm_i16, sr) if adpcm else pack_audio_pcm8_packet(pcm_u8, sr)
             if self.transport.is_connected:
                 self.transport.send_audio(apkt)
-            sent_samples += need
-            time.sleep(0.006)
+            sent_samples += chunk_samples
+            time.sleep(0.004)
 
     def _loop_video(self, gpu_dsp: GPUDspEngine, audio_dsp: AudioDspEngine):
         w, h = self.res_w, self.res_h

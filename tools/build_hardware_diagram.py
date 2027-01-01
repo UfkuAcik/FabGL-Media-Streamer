@@ -1,6 +1,6 @@
 """
 Builds a high-resolution (1600x1000) dark-theme annotated hardware overview diagram
-for Olimex ESP32-SBC-FabGL Media Streamer v2.0 from the clean PCB card in the
+for Olimex ESP32-SBC-FabGL Media Streamer from the clean PCB card in the
 companion Retro-Gamer repository.
 
 Old callout dots and leader stubs are smoothly removed via iterative Laplace
@@ -183,7 +183,7 @@ def main():
     f_card_mono = _load_mono(14)
 
     # Header block
-    title_txt = "Olimex ESP32-SBC-FabGL — Media Streamer v2.0 Hardware"
+    title_txt = "Olimex ESP32-SBC-FabGL — Media Streamer Hardware"
     tw = draw.textbbox((0, 0), title_txt, font=f_title)[2]
     draw.text(((W - tw) // 2, 26), title_txt, fill=(241, 245, 249, 255), font=f_title)
 
@@ -337,7 +337,7 @@ def main():
         draw_pin_dot(draw, px, py, c["color"])
 
     # Footer badge
-    foot = "FabGL-Media-Streamer v2.0  ·  github.com/UfkuAcik/FabGL-Media-Streamer  ·  Hardware Rev B (compatible with Rev A)"
+    foot = "FabGL-Media-Streamer  ·  github.com/UfkuAcik/FabGL-Media-Streamer  ·  Hardware Rev B (compatible with Rev A)"
     fw = draw.textbbox((0, 0), foot, font=f_badge)[2]
     draw.text(((W - fw) // 2, 972), foot, fill=(100, 116, 139, 255), font=f_badge)
 

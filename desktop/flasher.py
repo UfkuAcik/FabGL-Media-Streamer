@@ -76,7 +76,7 @@ def flash_prebuilt(
         cmd.append(seg["offset"])
         cmd.append(os.path.join(PREBUILT_DIR, seg["file"]))
 
-    log(f"Flashing prebuilt v{manifest.get('version', '2.0')} to {port} @ {baud} baud...")
+    log(f"Flashing prebuilt firmware to {port} @ {baud} baud...")
     prog(2)
 
     try:

@@ -1,6 +1,6 @@
 <div align="center">
 
-# 📺 Olimex ESP32-SBC-FabGL Media Streamer v2.0
+# 📺 Olimex ESP32-SBC-FabGL Media Streamer
 
 **Real-Time Wi-Fi & Bluetooth Classic VGA Video, Hi-Fi Noise-Shaped DAC Audio & Live Desktop Streamer**
 
@@ -18,12 +18,12 @@
 
 ---
 
-**FabGL Media Streamer v2.0** transforms the open-hardware **Olimex ESP32-SBC-FabGL** single-board computer into a full-featured, dual-wireless VGA media & desktop receiver. On the PC side, a GPU-accelerated **ModernGL** shader converts video frames in **linear-light Oklab** color space with Contrast-Adaptive Sharpening (CAS) and six perceptual dithering modes, while a dedicated float32 audio engine applies 3-band EQ, noise shaping, **IMA-ADPCM** compression, and an optional hardware-matched **Buzzer Boost** profile for the onboard PB1221P buzzer. On the ESP32 side, a custom zero-IRAM `StreamVGAController` lets **both 2.4 GHz Wi-Fi and Bluetooth Classic SPP** coexist inside a single binary with full `320×240` 64-color RGB222 VGA output, a dedicated **UDP `:5557` audio channel** that eliminates video-induced stuttering, 1-click USB firmware flashing, and a zero-console Windows `Launcher.bat`.
+**FabGL Media Streamer** transforms the open-hardware **Olimex ESP32-SBC-FabGL** single-board computer into a full-featured, dual-wireless VGA media & desktop receiver. On the PC side, a GPU-accelerated **ModernGL** shader converts video frames in **linear-light Oklab** color space with Contrast-Adaptive Sharpening (CAS) and six perceptual dithering modes, while a dedicated float32 audio engine applies stateful 3-band IIR EQ, noise shaping, **IMA-ADPCM** compression, and an optional hardware-matched **Buzzer Boost** profile for the onboard PB1221P buzzer. On the ESP32 side, a custom zero-IRAM `StreamVGAController` lets **both 2.4 GHz Wi-Fi and Bluetooth Classic SPP** coexist inside a single binary with full `320×240` 64-color RGB222 VGA output, a dedicated **UDP `:5557` audio channel** with silent auto-sleep DAC (`0V` idle in BT/Wi-Fi), 1-click USB firmware flashing, and a zero-console Windows `Launcher.bat`.
 
 > [!IMPORTANT]
 > **Wi-Fi Band Compatibility:** The **Olimex ESP32-SBC-FabGL** uses an ESP32-D0WD-V3 radio and **supports 2.4 GHz Wi-Fi ONLY (802.11 b/g/n)**. **5 GHz Wi-Fi networks are not supported.** Make sure your router broadcasts a 2.4 GHz SSID (or connect without a router using **Bluetooth Classic SPP** mode).
 
-![Olimex ESP32-SBC-FabGL Media Streamer v2.0 Hardware Overview](assets/olimex_fabgl_hardware.png)
+![Olimex ESP32-SBC-FabGL Media Streamer Hardware Overview](assets/olimex_fabgl_hardware.png)
 
 ---
 
@@ -32,7 +32,7 @@
 - [Real Hardware VGA Framebuffer Gallery](#-real-hardware-vga-framebuffer-gallery)
 - [Python Desktop GUI Showcase](#-python-desktop-gui-showcase)
 - [Measured Hardware Benchmarks](#-measured-hardware-benchmarks)
-- [Key Upgrades in v2.0](#-key-upgrades-in-v20)
+- [Key Features](#-key-features)
 - [System Architecture](#-system-architecture)
 - [Quick Start (Launcher.bat + 1-Click USB Flasher)](#-quick-start)
 - [Dual Transport: Wi-Fi & Bluetooth Classic](#-dual-transport-wi-fi--bluetooth-classic)
@@ -45,7 +45,7 @@
 
 ## 📸 Real Hardware VGA Framebuffer Gallery
 
-Every image below was captured **directly from the live VGA DMA framebuffer** of a physical **Olimex ESP32-SBC-FabGL Rev B** board running Firmware v2.0 (including the hardware-rendered top-right FPS OSD badge) using *Big Buck Bunny 4K* (Blender Foundation).
+Every image below was captured **directly from the live VGA DMA framebuffer** of a physical **Olimex ESP32-SBC-FabGL Rev B** board (including the hardware-rendered top-right FPS OSD badge) using *Big Buck Bunny 4K* (Blender Foundation).
 
 ### Side-by-Side Comparison (Exact Scene — Wi-Fi & Bluetooth Classic)
 
@@ -98,12 +98,13 @@ Real telemetry collected on an **Olimex ESP32-SBC-FabGL Rev B** (`ESP32-D0WD-V3`
 
 ---
 
-## ✨ Key Upgrades in v2.0
+## ✨ Key Features
 
 ### ESP32 Firmware (`firmware/src/main.cpp`)
 - **Unified Single-Binary Wi-Fi + Bluetooth Classic SPP**: Custom zero-IRAM `StreamVGAController` dead-strips FabGL's 8.3 KB IRAM vector primitive engine so **both** wireless stacks coexist comfortably (`Flash 50.7%`, `Static RAM 19.2%`).
 - **Stutter-Free Dedicated UDP `:5557` Audio Task (Core 1)**: Audio packets arrive on an independent UDP socket (`25 ms` unfragmented datagrams) into a **`32 KB` internal SRAM ring buffer** (Wi-Fi mode), completely bypassing TCP video head-of-line blocking for **zero underruns**.
-- **TV-Safe VESA `31.468 kHz / 60 Hz` VGA Modeline**: Custom `13.972 MHz` DoubleScan timing (`444` total clocks, `HFrontPorch=24`, `HSync=52`, `HBackPorch=48`) prevents left/right clipping on consumer TVs and enables bidirectional horizontal centering via **`VGA: ◀ 0 ▶`** (persisted to NVS).
+- **Silent Auto-Sleep Audio DAC (`GPIO 25`)**: Smoothly ramps down to `0V` and disables `DAC_CHANNEL_1` after ~330 ms of silence or on `Stop`, eliminating idle RF dip noise in both **Bluetooth Classic SPP** and Wi-Fi modes.
+- **TV-Safe VESA `31.468 kHz / 60 Hz` VGA Modeline**: Custom `13.972 MHz` DoubleScan timing (`444` total clocks, `HFrontPorch=24`, `HSync=52`, `HBackPorch=48`) prevents left/right clipping on consumer TVs and enables persistent bidirectional horizontal centering via **`Locate "FabGL Screen"`** (`◀ 0 ▶`, step `-16..+8`).
 - **Full `320×240` VGA in Both Modes**: VGA DMA buffer is reserved *before* wireless initialization, keeping `~36 KB` free SRAM in Wi-Fi mode (with `32 KB` audio ring) and `14 KB` free SRAM in Bluetooth mode.
 - **Zero-Drop 128 KB PSRAM Bluetooth Ring Buffer**: Bypasses Arduino-ESP32's buggy 512-byte `_spp_rx_queue` via `SerialBT.onData()`, achieving **1.04 Mbps zero-corruption** BT Classic SPP streaming.
 - **Internal SRAM TCP Bounce Buffer + HT40 Wi-Fi**: Avoids uncached PSRAM writes inside lwIP `recv()`, boosting TCP throughput by `+18%` (`2.79 → 3.28 Mbps`).
@@ -114,9 +115,9 @@ Real telemetry collected on an **Olimex ESP32-SBC-FabGL Rev B** (`ESP32-D0WD-V3`
 - **3 Complete Media Modes**: **Video File** (drag & drop, aspect-ratio `Fit / Crop / Stretch`, `lanczos` downscale), **Audio File** (embedded album art, 3 real-time VGA visualizer styles: *Spectrum + Art*, *Retro Oscilloscope*, *Cyber Neon Bars*), and **Live Desktop Share** (multi-monitor `mss` + **WASAPI system audio loopback**).
 - **Toggleable Hardware-Matched `📢 Buzzer Boost`**: **OFF by default** so **3.5 mm headphone** output stays clean, flat, and undistorted. Toggle ON when listening on the onboard `PB1221P` magnetic buzzer (`GPIO 25 → R36 150Ω → Q3 BC817`) to enable a 320 Hz high-pass filter, `+7.5 dB` 2.1 kHz resonant presence boost, smooth AGC, and loudness maximizer.
 - **Upgraded ModernGL GLSL DSP**: True **linear-light Oklab** dithering, **fixed FidelityFX-style CAS** sharpening with anti-ringing clamping, and **6 dither modes** (Bayer 8×8+FRC, IGN Blue Noise, Static Bayer 8×8, Retro Bayer 4×4, No Dither, Floyd-Steinberg).
-- **Broadcast-Grade Audio DSP**: Real-time **0–200% volume**, **3-band FFT EQ** (Bass / Mid / Treble), soft-limiter compressor, **TPDF dither + 1st-order noise shaping**, and **IMA-ADPCM** encoding.
-- **Smart Protocol v2.0 Encoder**: Automatically picks the smallest lossless representation per frame (**16×16 Dirty-Tile Delta** / **PackBits RLE** / **6-bit Packed RGB222**).
-- **Polished Dark-Mode Controls**: Custom dark `QComboBox` dropdown popups, tactile `:pressed`/`:disabled` button feedback (including `Stop`), **`WiFi Cfg`**, **`Mode Select`**, **`VGA: ◀ 0 ▶`** centering, and **1-Click USB Flasher** (`~21s` via prebuilt `esptool` or source build via PlatformIO).
+- **Broadcast-Grade Stateful IIR Audio DSP**: Real-time **0–200% volume**, stateful **3-band IIR biquad EQ** (Bass / Mid / Treble), 1st-order DC blocker, soft-limiter compressor, **TPDF dither + 1st-order noise shaping**, and **IMA-ADPCM** encoding — zero block-edge clicks or repeating syllables.
+- **Smart Protocol Encoder**: Automatically picks the smallest lossless representation per frame (**16×16 Dirty-Tile Delta** / **PackBits RLE** / **6-bit Packed RGB222**).
+- **Polished Dark-Mode Controls**: Custom dark `QComboBox` dropdown popups, instant non-blocking `Stop` button with tactile `:pressed`/`:disabled` feedback, **`WiFi Cfg`**, **`Mode Select`** (synced to the left Wi-Fi/BT toggle), persistent **`Locate "FabGL Screen"`** (`◀ 0 ▶`), and **1-Click USB Flasher** (`~21s` via prebuilt `esptool` or source build via PlatformIO).
 
 ---
 
@@ -132,13 +133,13 @@ Real telemetry collected on an **Olimex ESP32-SBC-FabGL Rev B** (`ESP32-D0WD-V3`
 │    ModernGL GLSL DSP (Fixed CAS + Linear Oklab + 6 Dither Modes)        │
 │    Audio DSP (3-Band EQ + Noise Shaping + Optional PB1221P Buzzer Boost)│
 │                          │                                              │
-│    Protocol v2.0 'FGL2' (16×16 Delta │ RLE │ PACK6 │ IMA-ADPCM)         │
+│    Binary Protocol 'FGL2' (16×16 Delta │ RLE │ PACK6 │ IMA-ADPCM)       │
 └───────────────┬───────────────────────────────┬─────────────────────────┘
                 │ Video/Ctrl: Wi-Fi TCP :5555   │ Audio: Wi-Fi UDP :5557
                 │ (or combined BT Classic SPP)  │ (zero HOL blocking!)
                 ▼                               ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                  OLIMEX ESP32-SBC-FabGL v2.0                            │
+│                  OLIMEX ESP32-SBC-FabGL                                 │
 │  [Core 0] Wi-Fi TCP (SRAM bounce RX + UDP :5556) / BT (128KB PSRAM ring)│
 │           └─ Video Decoder ─► PSRAM Backbuffer + Live FPS OSD           │
 │                               └─ 32-bit LUT Blitter (x^2 DMA order)     │
@@ -169,7 +170,7 @@ Simply double-click **`Launcher.bat`** on Windows:
 1. Plug your **Olimex ESP32-SBC-FabGL** into USB.
 2. Click **`⚡ Flash ESP32 (USB)`** in the top-right bar.
 3. Select your board's COM port (auto-highlighted with `[ESP32 USB]`).
-4. Click **`⚡ Quick Flash (Prebuilt v2.0)`** — flashes verified prebuilt binaries from `firmware/prebuilt/` in **~21 seconds** with zero compiler setup! *(Or click `Build & Flash (PlatformIO)` if you want to build from source.)*
+4. Click **`⚡ Quick Flash (Prebuilt)`** — flashes verified prebuilt binaries from `firmware/prebuilt/` in **~21 seconds** with zero compiler setup! *(Or click `Build & Flash (PlatformIO)` if you want to build from source.)*
 
 ---
 
@@ -179,7 +180,7 @@ Simply double-click **`Launcher.bat`** on Windows:
 1. Click **`📡 WiFi Cfg`** in the GUI to save your **2.4 GHz** Wi-Fi SSID & password permanently to ESP32 NVS *(or plug a PS/2 keyboard and press `F2` on boot)*.
 2. Click **`🔍 Discover`** (UDP auto-discovery on port `5556`) or enter the IP shown on the VGA monitor.
 3. Click **`Connect`**, choose a mode (**Video / Audio / Live Desktop**), and hit **`▶ Play Stream`**.
-4. *(Optional)* Use **`VGA: ◀ 0 ▶`** to fine-tune horizontal centering on your monitor/TV, and toggle **`📢 Buzzer Boost`** ON only when using the onboard buzzer (keep OFF for 3.5 mm headphones).
+4. *(Optional)* Use **`Locate "FabGL Screen"`** (`◀ 0 ▶`) to fine-tune horizontal centering on your monitor/TV (saved automatically), and toggle **`📢 Buzzer Boost`** ON only when using the onboard buzzer (keep OFF for 3.5 mm headphones).
 
 ### Bluetooth Classic SPP Mode (Router-Free Wireless!)
 1. Click **`⇄ Mode Select`** (or press `F3` on a PS/2 keyboard) to reboot the ESP32 into **Bluetooth Classic SPP** mode (`FabGL-Streamer`).
@@ -212,7 +213,7 @@ FabGL-Media-Streamer/
 ├── requirements.txt                    # Python dependencies
 ├── sample_media.mp4                    # Quick sample test video
 ├── desktop/                            # Modular Python desktop engine
-│   ├── protocol.py                     # Protocol v2.0 ('FGL2'), Delta/RLE/PACK6, IMA-ADPCM
+│   ├── protocol.py                     # Binary Protocol ('FGL2'), Delta/RLE/PACK6, IMA-ADPCM
 │   ├── video_dsp.py                    # ModernGL GLSL shader (Linear Oklab + CAS + 6 dithers)
 │   ├── audio_dsp.py                    # 3-band EQ, Buzzer Boost (PB1221P), noise shaping, viz
 │   ├── media_sources.py                # FFmpeg decoder, album art, mss + WASAPI loopback
@@ -221,7 +222,7 @@ FabGL-Media-Streamer/
 │   └── gui.py                          # PySide6 dark-theme desktop interface
 ├── firmware/
 │   ├── platformio.ini                  # PlatformIO config (unified Wi-Fi + BT build)
-│   ├── src/main.cpp                    # ESP32 v2.0 firmware (StreamVGAController + UDP Audio)
+│   ├── src/main.cpp                    # ESP32 firmware (StreamVGAController + UDP Audio)
 │   ├── olimex_fabgl_streamer/          # Synced Arduino IDE sketch mirror
 │   └── prebuilt/                       # Ready-to-flash binaries + manifest.json
 ├── tools/
@@ -241,7 +242,7 @@ FabGL-Media-Streamer/
 
 ## 📚 Documentation & Credits
 
-- **[Architecture & Protocol v2.0](docs/ARCHITECTURE.md)**
+- **[Architecture & Wire Protocol](docs/ARCHITECTURE.md)**
 - **[Real Hardware Benchmarks](docs/BENCHMARKS.md)**
 - **[Official Olimex Rev B Schematic](docs/ESP32-SBC-FabGL_Rev_B.pdf)**
 

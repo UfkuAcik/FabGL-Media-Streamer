@@ -10,9 +10,115 @@ Features:
   - Real-time VGA Audio Visualizer (Spectrum + Album Art, Oscilloscope, Cyber Bars)
 """
 
+import math
 from typing import Optional
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+
+class BiquadFilter:
+    """Stateful Direct Form II Transposed 2nd-order IIR biquad (click-free across chunks)."""
+
+    def __init__(self):
+        self.b0 = 1.0
+        self.b1 = 0.0
+        self.b2 = 0.0
+        self.a1 = 0.0
+        self.a2 = 0.0
+        self.z1 = 0.0
+        self.z2 = 0.0
+
+    def reset(self):
+        self.z1 = 0.0
+        self.z2 = 0.0
+
+    def set_identity(self):
+        self.b0, self.b1, self.b2 = 1.0, 0.0, 0.0
+        self.a1, self.a2 = 0.0, 0.0
+
+    def set_highpass(self, sr: int, fc: float, q: float = 0.707):
+        w0 = 2.0 * math.pi * fc / max(sr, 1000)
+        cosw = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * q)
+        a0 = 1.0 + alpha
+        self.b0 = ((1.0 + cosw) * 0.5) / a0
+        self.b1 = (-(1.0 + cosw)) / a0
+        self.b2 = ((1.0 + cosw) * 0.5) / a0
+        self.a1 = (-2.0 * cosw) / a0
+        self.a2 = (1.0 - alpha) / a0
+
+    def set_lowpass(self, sr: int, fc: float, q: float = 0.707):
+        w0 = 2.0 * math.pi * fc / max(sr, 1000)
+        cosw = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * q)
+        a0 = 1.0 + alpha
+        self.b0 = ((1.0 - cosw) * 0.5) / a0
+        self.b1 = (1.0 - cosw) / a0
+        self.b2 = ((1.0 - cosw) * 0.5) / a0
+        self.a1 = (-2.0 * cosw) / a0
+        self.a2 = (1.0 - alpha) / a0
+
+    def set_peaking(self, sr: int, fc: float, gain_db: float, q: float = 1.0):
+        if abs(gain_db) < 0.05:
+            self.set_identity()
+            return
+        A = 10.0 ** (gain_db / 40.0)
+        w0 = 2.0 * math.pi * fc / max(sr, 1000)
+        cosw = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * q)
+        a0 = 1.0 + alpha / A
+        self.b0 = (1.0 + alpha * A) / a0
+        self.b1 = (-2.0 * cosw) / a0
+        self.b2 = (1.0 - alpha * A) / a0
+        self.a1 = (-2.0 * cosw) / a0
+        self.a2 = (1.0 - alpha / A) / a0
+
+    def set_lowshelf(self, sr: int, fc: float, gain_db: float, s: float = 0.9):
+        if abs(gain_db) < 0.05:
+            self.set_identity()
+            return
+        A = 10.0 ** (gain_db / 40.0)
+        w0 = 2.0 * math.pi * fc / max(sr, 1000)
+        cosw = math.cos(w0)
+        sinw = math.sin(w0)
+        alpha = sinw * 0.5 * math.sqrt((A + 1.0 / A) * (1.0 / s - 1.0) + 2.0)
+        sqA = 2.0 * math.sqrt(A) * alpha
+        a0 = (A + 1.0) + (A - 1.0) * cosw + sqA
+        self.b0 = (A * ((A + 1.0) - (A - 1.0) * cosw + sqA)) / a0
+        self.b1 = (2.0 * A * ((A - 1.0) - (A + 1.0) * cosw)) / a0
+        self.b2 = (A * ((A + 1.0) - (A - 1.0) * cosw - sqA)) / a0
+        self.a1 = (-2.0 * ((A - 1.0) + (A + 1.0) * cosw)) / a0
+        self.a2 = ((A + 1.0) + (A - 1.0) * cosw - sqA) / a0
+
+    def set_highshelf(self, sr: int, fc: float, gain_db: float, s: float = 0.9):
+        if abs(gain_db) < 0.05:
+            self.set_identity()
+            return
+        A = 10.0 ** (gain_db / 40.0)
+        w0 = 2.0 * math.pi * fc / max(sr, 1000)
+        cosw = math.cos(w0)
+        sinw = math.sin(w0)
+        alpha = sinw * 0.5 * math.sqrt((A + 1.0 / A) * (1.0 / s - 1.0) + 2.0)
+        sqA = 2.0 * math.sqrt(A) * alpha
+        a0 = (A + 1.0) - (A - 1.0) * cosw + sqA
+        self.b0 = (A * ((A + 1.0) + (A - 1.0) * cosw + sqA)) / a0
+        self.b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cosw)) / a0
+        self.b2 = (A * ((A + 1.0) + (A - 1.0) * cosw - sqA)) / a0
+        self.a1 = (2.0 * ((A - 1.0) - (A + 1.0) * cosw)) / a0
+        self.a2 = ((A + 1.0) - (A - 1.0) * cosw - sqA) / a0
+
+    def process_list(self, data: list) -> list:
+        b0, b1, b2 = self.b0, self.b1, self.b2
+        a1, a2 = self.a1, self.a2
+        z1, z2 = self.z1, self.z2
+        out = [0.0] * len(data)
+        for i, x in enumerate(data):
+            y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            out[i] = y
+        self.z1, self.z2 = z1, z2
+        return out
 
 
 class AudioDspEngine:
@@ -26,18 +132,50 @@ class AudioDspEngine:
         self.treble_db = 0.0
         self.buzzer_boost = False
 
-        # Persistent DSP state (prevents boundary clicks between chunks!)
+        # Persistent DSP state (zero clicks or echoes between chunks!)
         self._dc_x1 = 0.0
         self._dc_y1 = 0.0
         self._err_state = 0.0
         self._agc_gain = 1.0
         self._rng = np.random.default_rng(42)
 
+        # Stateful IIR EQ biquads
+        self._eq_low = BiquadFilter()
+        self._eq_mid = BiquadFilter()
+        self._eq_high = BiquadFilter()
+        self._eq_key = None
+
+        # Stateful IIR Buzzer Boost biquads (PB1221P 2 kHz magnetic buzzer)
+        self._buz_hpf = BiquadFilter()
+        self._buz_peak = BiquadFilter()
+        self._buz_lpf = BiquadFilter()
+        self._buz_sr = None
+        self._update_buzzer_filters()
+
+    def _update_eq_filters(self):
+        key = (self.sample_rate, round(self.bass_db, 2), round(self.mid_db, 2), round(self.treble_db, 2))
+        if key == self._eq_key:
+            return
+        self._eq_key = key
+        self._eq_low.set_lowshelf(self.sample_rate, 220.0, self.bass_db)
+        self._eq_mid.set_peaking(self.sample_rate, 1200.0, self.mid_db, q=0.8)
+        self._eq_high.set_highshelf(self.sample_rate, 3600.0, self.treble_db)
+
+    def _update_buzzer_filters(self):
+        if self._buz_sr == self.sample_rate:
+            return
+        self._buz_sr = self.sample_rate
+        self._buz_hpf.set_highpass(self.sample_rate, 320.0, q=0.707)
+        self._buz_peak.set_peaking(self.sample_rate, 2100.0, 7.5, q=1.1)
+        self._buz_lpf.set_lowpass(self.sample_rate, min(7000.0, self.sample_rate * 0.42), q=0.707)
+
     def reset_state(self):
         self._dc_x1 = 0.0
         self._dc_y1 = 0.0
         self._err_state = 0.0
         self._agc_gain = 1.0
+        for f in (self._eq_low, self._eq_mid, self._eq_high, self._buz_hpf, self._buz_peak, self._buz_lpf):
+            f.reset()
 
     def set_params(
         self,
@@ -52,6 +190,8 @@ class AudioDspEngine:
     ):
         if sample_rate and sample_rate != self.sample_rate:
             self.sample_rate = int(sample_rate)
+            self._update_buzzer_filters()
+            self._eq_key = None
         self.volume = float(volume)
         self.mute = bool(mute)
         self.noise_shaping = bool(noise_shaping)
@@ -60,41 +200,45 @@ class AudioDspEngine:
         self.treble_db = float(treble_db)
         self.buzzer_boost = bool(buzzer_boost)
 
+    def _apply_dc_block(self, samples: np.ndarray) -> np.ndarray:
+        """Stateful 1st-order DC blocker (continuous phase across chunk boundaries)."""
+        x1 = self._dc_x1
+        y1 = self._dc_y1
+        s_list = samples.tolist()
+        out = [0.0] * len(s_list)
+        for i, x in enumerate(s_list):
+            y = x - x1 + 0.995 * y1
+            x1 = x
+            y1 = y
+            out[i] = y
+        self._dc_x1 = x1
+        self._dc_y1 = y1
+        return np.asarray(out, dtype=np.float32)
+
     def _apply_eq(self, samples: np.ndarray) -> np.ndarray:
         if abs(self.bass_db) < 0.1 and abs(self.mid_db) < 0.1 and abs(self.treble_db) < 0.1:
             return samples
-        n = samples.size
-        if n < 32:
-            return samples
-        spec = np.fft.rfft(samples)
-        freqs = np.fft.rfftfreq(n, d=1.0 / max(self.sample_rate, 1000))
-        gain_db = np.zeros_like(freqs, dtype=np.float32)
-
-        # Smooth cosine crossfades between bands: Bass (<250Hz), Mid (250-3500Hz), Treble (>3500Hz)
-        bass_w = np.clip(1.0 - (freqs - 120.0) / 260.0, 0.0, 1.0)
-        treb_w = np.clip((freqs - 2400.0) / 2400.0, 0.0, 1.0)
-        mid_w = np.clip(1.0 - bass_w - treb_w, 0.0, 1.0)
-
-        gain_db = bass_w * self.bass_db + mid_w * self.mid_db + treb_w * self.treble_db
-        gain_lin = np.power(10.0, gain_db / 20.0).astype(np.float32)
-        return np.fft.irfft(spec * gain_lin, n=n).astype(np.float32)
+        self._update_eq_filters()
+        data = samples.tolist()
+        if abs(self.bass_db) >= 0.1:
+            data = self._eq_low.process_list(data)
+        if abs(self.mid_db) >= 0.1:
+            data = self._eq_mid.process_list(data)
+        if abs(self.treble_db) >= 0.1:
+            data = self._eq_high.process_list(data)
+        return np.asarray(data, dtype=np.float32)
 
     def _apply_buzzer_boost(self, samples: np.ndarray) -> np.ndarray:
         """
-        Hardware-matched acoustic EQ + smooth AGC for Olimex Rev B onboard buzzer
+        Stateful IIR acoustic EQ + smooth AGC for Olimex Rev B onboard buzzer
         (GPIO 25 -> R36 150R -> Q3 BC817-40 -> BUZ1 PB1221P 2 kHz magnetic buzzer).
         """
-        x = samples
-        n = x.size
-        if n >= 32:
-            spec = np.fft.rfft(x)
-            freqs = np.fft.rfftfreq(n, d=1.0 / max(self.sample_rate, 1000))
-            hp_db = -24.0 * np.clip((360.0 - freqs) / 280.0, 0.0, 1.0)
-            bell = np.exp(-0.5 * ((np.log2(np.maximum(freqs, 20.0) / 2100.0)) / 0.85) ** 2)
-            pres_db = 7.5 * bell
-            hf_db = -5.0 * np.clip((freqs - 7000.0) / 4000.0, 0.0, 1.0)
-            gain_lin = np.power(10.0, (hp_db + pres_db + hf_db) / 20.0).astype(np.float32)
-            x = np.fft.irfft(spec * gain_lin, n=n).astype(np.float32)
+        self._update_buzzer_filters()
+        data = samples.tolist()
+        data = self._buz_hpf.process_list(data)
+        data = self._buz_peak.process_list(data)
+        data = self._buz_lpf.process_list(data)
+        x = np.asarray(data, dtype=np.float32)
 
         rms = float(np.sqrt(np.mean(x * x)) + 1e-6)
         if rms > 0.008:
@@ -121,10 +265,10 @@ class AudioDspEngine:
 
         x = np.ascontiguousarray(pcm_f32, dtype=np.float32)
 
-        # 1. Remove tiny DC offset (mean removal + gentle high-pass continuity)
-        x = x - float(np.mean(x)) * 0.15
+        # 1. Stateful 1st-order DC blocker (no boundary step!)
+        x = self._apply_dc_block(x)
 
-        # 2. 3-band EQ
+        # 2. Stateful 3-band IIR EQ
         x = self._apply_eq(x)
 
         # 3. Optional PB1221P Buzzer Boost (OFF by default for clean 3.5 mm headphones)
