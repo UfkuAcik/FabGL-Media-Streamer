@@ -1,9 +1,9 @@
 /*
- * Olimex ESP32-SBC-FabGL Media Streamer Firmware
+ * Olimex ESP32-SBC-FabGL Media Receiver Firmware
  * ==============================================
  * Dual-Transport High-Performance VGA & DAC Audio Receiver
  *   - Wi-Fi Mode   : TCP :5555 (TCP_NODELAY) + UDP Audio :5557 + UDP Discovery :5556
- *   - BT Classic   : BluetoothSerial SPP ("FabGL-Streamer")
+ *   - BT Classic   : BluetoothSerial SPP ("FabGL-Receiver")
  *   - Video Codecs : RAW8, 6-bit PACK6, PackBits RLE, 16x16 Delta Tiles,
  *                    Half-Res (160x120) 2x2 Doubled RLE/PACK6
  *   - Audio Engine : Hardware Timer 3 (40 MHz base) -> GPIO25 Direct DAC
@@ -56,8 +56,9 @@ static const char* HARDCODED_WIFI_PASSWORD = "";
 static const uint16_t TCP_STREAM_PORT   = 5555;
 static const uint16_t UDP_DISCOVER_PORT = 5556;
 static const uint16_t UDP_AUDIO_PORT    = 5557;
-static const char*    BT_DEVICE_NAME    = "FabGL-Streamer";
+static const char*    BT_DEVICE_NAME    = "FabGL-Receiver";
 static const char*    FW_VERSION        = "1.0";
+static const int      DEFAULT_SCREEN_OX = -12; // Step -6 (-12 px) symmetric VESA porches
 
 // TV-safe VESA-exact 31.468 kHz / 60 Hz DoubleScan modeline (444 total clocks, 32-bit DMA aligned)
 // HFrontPorch=24, HSync=52, HBackPorch=48 -> moveScreen(dx, 0) works cleanly in BOTH directions.
@@ -206,7 +207,7 @@ static uint8_t  g_rgb222_to_raw[64];
 // Active display & transport state
 static volatile int      g_fb_width         = 320;
 static volatile int      g_fb_height        = 240;
-static volatile int      g_screen_ox        = 0; // Horizontal safe-area centering offset
+static volatile int      g_screen_ox        = DEFAULT_SCREEN_OX; // Default step -6 (-12 px)
 static volatile int      g_screen_oy        = 0;
 static volatile uint8_t  g_transport_mode   = MODE_WIFI;
 static volatile bool     g_osd_enabled      = true;
@@ -236,6 +237,14 @@ enum DacPowerState : uint8_t {
   DAC_ACTIVE    = 2,
   DAC_RAMP_DOWN = 3
 };
+
+// Stage-1 64 KB PSRAM Audio FIFO for Bluetooth Classic SPP mode
+// Absorbs large RFCOMM video frame bursts so the 4 KB SRAM ISR ring never starves!
+#define BT_AUDIO_PSRAM_SIZE (64 * 1024)
+#define BT_AUDIO_PSRAM_MASK (BT_AUDIO_PSRAM_SIZE - 1)
+static uint8_t*          g_bt_audio_psram   = nullptr;
+static volatile uint32_t g_bt_audio_head    = 0;
+static volatile uint32_t g_bt_audio_tail    = 0;
 
 // Lock-free Internal SRAM Audio Ring Buffer
 static uint8_t*          g_audio_buf        = nullptr;
@@ -290,8 +299,8 @@ static void loadConfig() {
   g_transport_mode = g_prefs.getUChar("mode", MODE_WIFI);
   int w = g_prefs.getInt("width", 320);
   int h = g_prefs.getInt("height", 240);
-  g_screen_ox = g_prefs.getInt("scr_ox2", 0);
-  g_screen_oy = g_prefs.getInt("scr_oy2", 0);
+  g_screen_ox = g_prefs.getInt("scr_ox3", DEFAULT_SCREEN_OX);
+  g_screen_oy = g_prefs.getInt("scr_oy3", 0);
   g_prefs.end();
   if (g_screen_ox < -32) g_screen_ox = -32;
   if (g_screen_ox > 16) g_screen_ox = 16;
@@ -332,8 +341,8 @@ static void saveResToNVS(int w, int h) {
 
 static void saveScreenOffsetToNVS(int ox, int oy) {
   g_prefs.begin("fgl_cfg", false);
-  g_prefs.putInt("scr_ox2", ox);
-  g_prefs.putInt("scr_oy2", oy);
+  g_prefs.putInt("scr_ox3", ox);
+  g_prefs.putInt("scr_oy3", oy);
   g_prefs.end();
 }
 
@@ -517,12 +526,49 @@ static void initAudioDAC(uint32_t sampleRate) {
   }
 }
 
+static void pumpBtAudioToSramLocked() {
+  if (!g_bt_audio_psram || !g_audio_buf || g_audio_buf_size == 0) return;
+  uint32_t ph = g_bt_audio_head;
+  uint32_t pt = g_bt_audio_tail;
+  uint32_t sh = g_audio_head;
+  bool moved = false;
+  while (pt != ph) {
+    uint32_t next = sh + 1;
+    if (next >= g_audio_buf_size) next = 0;
+    if (next == g_audio_tail) break;
+    g_audio_buf[sh] = g_bt_audio_psram[pt];
+    sh = next;
+    pt = (pt + 1) & BT_AUDIO_PSRAM_MASK;
+    moved = true;
+  }
+  if (moved) {
+    __sync_synchronize();
+    g_audio_head = sh;
+    g_bt_audio_tail = pt;
+  }
+}
+
+static void pumpBtAudioToSram() {
+  if (!g_bt_audio_psram || g_bt_audio_head == g_bt_audio_tail) return;
+  if (g_audio_prod_mutex && xSemaphoreTake(g_audio_prod_mutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+    pumpBtAudioToSramLocked();
+    xSemaphoreGive(g_audio_prod_mutex);
+  }
+}
+
 static inline uint16_t getAudioFillPercent() {
   if (!g_audio_buf || g_audio_buf_size == 0) return 0;
-  uint32_t h = g_audio_head;
-  uint32_t t = g_audio_tail;
-  uint32_t used = (h >= t) ? (h - t) : (g_audio_buf_size - t + h);
-  return (uint16_t)((used * 100UL) / g_audio_buf_size);
+  uint32_t sh = g_audio_head;
+  uint32_t st = g_audio_tail;
+  uint32_t sram_used = (sh >= st) ? (sh - st) : (g_audio_buf_size - st + sh);
+  if (g_bt_audio_psram) {
+    uint32_t ph = g_bt_audio_head;
+    uint32_t pt = g_bt_audio_tail;
+    uint32_t psram_used = (ph - pt) & BT_AUDIO_PSRAM_MASK;
+    uint32_t pct = ((sram_used + psram_used) * 100UL) / 16384UL; // 16 KB = ~1024 ms @ 16 kHz
+    return (uint16_t)(pct > 100 ? 100 : pct);
+  }
+  return (uint16_t)((sram_used * 100UL) / g_audio_buf_size);
 }
 
 static inline void pushAudioSample(uint8_t s) {
@@ -534,6 +580,16 @@ static inline void pushAudioSample(uint8_t s) {
     if (out < 0) out = 0;
     else if (out > 255) out = 255;
     s = (uint8_t)out;
+  }
+  if (g_bt_audio_psram) {
+    uint32_t ph = g_bt_audio_head;
+    uint32_t next = (ph + 1) & BT_AUDIO_PSRAM_MASK;
+    if (next != g_bt_audio_tail) {
+      g_bt_audio_psram[ph] = s;
+      __sync_synchronize();
+      g_bt_audio_head = next;
+    }
+    return;
   }
   uint32_t h = g_audio_head;
   uint32_t next = h + 1;
@@ -553,6 +609,7 @@ static void pushAudioPCM8(const uint8_t* data, size_t len) {
   for (size_t i = 0; i < len; ++i) {
     pushAudioSample(data[i]);
   }
+  if (g_bt_audio_psram) pumpBtAudioToSramLocked();
   if (g_audio_prod_mutex) xSemaphoreGive(g_audio_prod_mutex);
 }
 
@@ -591,6 +648,7 @@ static void decodeAndPushADPCM(const uint8_t* payload, size_t len, uint16_t samp
       produced++;
     }
   }
+  if (g_bt_audio_psram) pumpBtAudioToSramLocked();
   if (g_audio_prod_mutex) xSemaphoreGive(g_audio_prod_mutex);
 }
 
@@ -948,7 +1006,7 @@ void drawStandbyDashboard() {
   fbFillRect(ox + 18, oy + 12, ox + 302, oy + 40, c_hdr);
   fbDrawRect(ox + 18, oy + 12, ox + 302, oy + 40, c_cyan);
   fbDrawText(ox + 48, oy + 17, "OLIMEX ESP32-SBC-FabGL", c_white);
-  fbDrawText(ox + 44, oy + 28, "Wi-Fi + BT Media Streamer", c_ltblue);
+  fbDrawText(ox + 44, oy + 28, "Wi-Fi + BT Media Receiver", c_ltblue);
 
   // Transport Status Card
   fbFillRect(ox + 18, oy + 46, ox + 302, oy + 102, c_panel);
@@ -1275,6 +1333,7 @@ static void handlePacket(const PacketHeader& hdr, const uint8_t* payload) {
     case PKT_RESET: {
       g_is_streaming = false;
       g_audio_head = g_audio_tail;
+      g_bt_audio_head = g_bt_audio_tail = 0;
       g_audio_underruns = 0;
       g_audio_was_empty = true;
       if (g_dac_state == DAC_ACTIVE || g_dac_state == DAC_RAMP_UP) {
@@ -1672,12 +1731,29 @@ static void handleSerialLine(const String& line) {
     for (int k = 0; k < total; ++k) {
       float s = sinf(2.0f * 3.14159265f * 440.0f * (float)k / 22050.0f);
       uint8_t u = (uint8_t)(128.0f + s * 107.0f);
-      while (((g_audio_head + 1) % g_audio_buf_size) == g_audio_tail) {
-        delay(1);
+      if (g_bt_audio_psram) {
+        while (((g_bt_audio_head + 1) & BT_AUDIO_PSRAM_MASK) == g_bt_audio_tail) {
+          pumpBtAudioToSram();
+          delay(1);
+        }
+        pushAudioSample(u);
+        if ((k & 63) == 0) pumpBtAudioToSram();
+      } else {
+        while (((g_audio_head + 1) % g_audio_buf_size) == g_audio_tail) {
+          delay(1);
+        }
+        pushAudioSample(u);
       }
-      pushAudioSample(u);
     }
-    delay(450);
+    if (g_bt_audio_psram) {
+      uint32_t t_end = millis() + 600;
+      while (millis() < t_end) {
+        pumpBtAudioToSram();
+        delay(2);
+      }
+    } else {
+      delay(450);
+    }
     Serial.printf("OK TEST_TONE isr=%u played=%u min=%u max=%u dac_state=%u\n",
                   (unsigned)(g_audio_isr_ticks - i0),
                   (unsigned)(g_audio_played - p0),
@@ -1746,6 +1822,8 @@ void setup() {
   if (g_transport_mode == MODE_BT) {
     g_bt_ring = (uint8_t*)ps_malloc(BT_RING_SIZE);
     g_bt_head = g_bt_tail = 0;
+    g_bt_audio_psram = (uint8_t*)ps_malloc(BT_AUDIO_PSRAM_SIZE);
+    g_bt_audio_head = g_bt_audio_tail = 0;
     esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
     SerialBT.onData(onBtSppData);
     SerialBT.begin(BT_DEVICE_NAME);
@@ -1801,7 +1879,7 @@ void setup() {
     xTaskCreatePinnedToCore(wifiServerTask, "WiFiServer", 12288, nullptr, 3, nullptr, 0);
   }
 
-  Serial.printf("[READY] FabGL Streamer | Mode=%s | %dx%d | Heap=%uKB | PSRAM=%uKB\n",
+  Serial.printf("[READY] FabGL Receiver | Mode=%s | %dx%d | Heap=%uKB | PSRAM=%uKB\n",
                 (g_transport_mode == MODE_BT) ? "BT" : "WIFI",
                 g_fb_width, g_fb_height,
                 (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getFreePsram() / 1024));
@@ -1809,6 +1887,11 @@ void setup() {
 
 void loop() {
   pollSerialCommands();
+
+  // Keep BT 4 KB SRAM audio ring topped up from 64 KB PSRAM FIFO (zero ISR PSRAM stalls!)
+  if (g_bt_audio_psram != nullptr) {
+    pumpBtAudioToSram();
+  }
 
   // Safely power down GPIO 25 DAC pin after ISR finishes ramping down to 0V
   if (g_dac_need_disable && g_dac_state == DAC_IDLE_OFF) {
@@ -1843,5 +1926,5 @@ void loop() {
     }
   }
 
-  vTaskDelay(pdMS_TO_TICKS(20));
+  vTaskDelay(pdMS_TO_TICKS((g_transport_mode == MODE_BT && g_is_streaming) ? 4 : 15));
 }

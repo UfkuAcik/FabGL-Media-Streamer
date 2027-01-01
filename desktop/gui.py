@@ -465,6 +465,7 @@ class WiFiConfigDialog(QDialog):
 
 
 class VideoStreamerApp(QMainWindow):
+    DEFAULT_SCREEN_STEP = -6
     frame_ready = Signal(QImage, QImage)
     conn_changed = Signal(bool, str)
     media_ended = Signal()
@@ -527,7 +528,7 @@ class VideoStreamerApp(QMainWindow):
         self._pause_ev.set()
         self._worker: Optional[threading.Thread] = None
         self._settings = QSettings("FabGLMediaStreamer", "DesktopGUI")
-        self.screen_step = max(-16, min(8, int(self._settings.value("vga/locate_step", 0))))
+        self.screen_step = max(-16, min(8, int(self._settings.value("vga/screen_step", self.DEFAULT_SCREEN_STEP))))
         self._cleanup_thread: Optional[threading.Thread] = None
         self._audio_pump: Optional[threading.Thread] = None
         self._audio_reset_ev = threading.Event()
@@ -676,9 +677,9 @@ class VideoStreamerApp(QMainWindow):
         vl.addWidget(self.aspect_combo)
         vl.addWidget(QLabel("FPS:"))
         self.fps_combo = QComboBox()
-        for f in (15, 20, 24, 30, 45, 60):
+        for f in (8, 15, 20, 24, 30, 45, 60):
             self.fps_combo.addItem(f"{f}", float(f))
-        self.fps_combo.setCurrentIndex(3)
+        self.fps_combo.setCurrentIndex(4)
         vl.addWidget(self.fps_combo)
         vl.addWidget(QLabel("Audio:"))
         self.audio_profile_combo = QComboBox()
@@ -729,9 +730,9 @@ class VideoStreamerApp(QMainWindow):
         dl.addWidget(self.desk_aspect_combo)
         dl.addWidget(QLabel("FPS:"))
         self.desk_fps_combo = QComboBox()
-        for f in (10, 15, 20, 24, 30):
+        for f in (8, 10, 15, 20, 24, 30):
             self.desk_fps_combo.addItem(f"{f}", float(f))
-        self.desk_fps_combo.setCurrentIndex(3)
+        self.desk_fps_combo.setCurrentIndex(4)
         dl.addWidget(self.desk_fps_combo)
         self.sys_audio_chk = QCheckBox("🔊 Stream System Audio (WASAPI)")
         self.sys_audio_chk.setChecked(True)
@@ -837,7 +838,7 @@ class VideoStreamerApp(QMainWindow):
         self.vga_reset_btn = QPushButton(self._fmt_screen_step(self.screen_step))
         self.vga_reset_btn.setFixedWidth(36)
         self.vga_reset_btn.setStyleSheet("padding: 3px 2px;")
-        self.vga_reset_btn.setToolTip('Current horizontal step (click to reset to 0)')
+        self.vga_reset_btn.setToolTip(f'Current horizontal step (click to reset to default {self.DEFAULT_SCREEN_STEP})')
         self.vga_reset_btn.clicked.connect(lambda: self._adjust_screen_step(0, reset=True))
         self.vga_right_btn = QPushButton("▶")
         self.vga_right_btn.setFixedWidth(28)
@@ -996,7 +997,7 @@ class VideoStreamerApp(QMainWindow):
         self.btn_bt.setChecked(mode == MODE_BT)
         self.conn_stack.setCurrentIndex(0 if mode == MODE_WIFI else 1)
         if mode == MODE_BT:
-            # Sensible BT defaults: 15 FPS + ADPCM 16 kHz for smooth real-time playback
+            # Audio-first BT defaults: 8 FPS + ADPCM 16 kHz for freeze-free playback
             self.fps_combo.setCurrentIndex(0)
             self.audio_profile_combo.setCurrentIndex(4)
             self.audio_only_rate_combo.setCurrentIndex(3)
@@ -1004,10 +1005,10 @@ class VideoStreamerApp(QMainWindow):
             self.res_combo.setCurrentIndex(0)
             self._refresh_bt_list()
         else:
-            self.fps_combo.setCurrentIndex(3)
+            self.fps_combo.setCurrentIndex(4)
             self.audio_profile_combo.setCurrentIndex(1)
             self.audio_only_rate_combo.setCurrentIndex(0)
-            self.desk_fps_combo.setCurrentIndex(4)
+            self.desk_fps_combo.setCurrentIndex(5)
         tname = "Bluetooth Classic SPP" if mode == MODE_BT else "Wi-Fi 2.4 GHz"
         self.switch_mode_btn.setToolTip(f"Switch Olimex ESP32 board to {tname} mode and reboot")
         self._sync_profile_vars()
@@ -1037,7 +1038,7 @@ class VideoStreamerApp(QMainWindow):
             self.target_fps = float(self.fps_combo.currentData())
             self.audio_rate, self.use_adpcm = self.audio_profile_combo.currentData()
         elif self.media_mode == 1:
-            self.target_fps = 12.0 if self.transport_mode == MODE_BT else 20.0
+            self.target_fps = 5.0 if self.transport_mode == MODE_BT else 20.0
             self.audio_rate, self.use_adpcm = self.audio_only_rate_combo.currentData()
         else:
             self.aspect_mode = self.desk_aspect_combo.currentData()
@@ -1204,9 +1205,9 @@ class VideoStreamerApp(QMainWindow):
         return f"{step:+d}" if step != 0 else "0"
 
     def _adjust_screen_step(self, delta: int, reset: bool = False):
-        new_step = 0 if reset else max(-16, min(8, self.screen_step + delta))
+        new_step = self.DEFAULT_SCREEN_STEP if reset else max(-16, min(8, self.screen_step + delta))
         self.screen_step = new_step
-        self._settings.setValue("vga/locate_step", self.screen_step)
+        self._settings.setValue("vga/screen_step", self.screen_step)
         self.vga_reset_btn.setText(self._fmt_screen_step(self.screen_step))
         px = self.screen_step * 2
         if self.transport.is_connected:
@@ -1460,9 +1461,9 @@ class VideoStreamerApp(QMainWindow):
         """
         audio_dsp = AudioDspEngine(sr)
         is_bt = (self.transport_mode == MODE_BT)
-        chunk_s = 0.020 if is_bt else 0.025
+        chunk_s = 0.040 if is_bt else 0.025
         chunk_samples = max(256, int(round(sr * chunk_s)))
-        prefill_chunks = 5 if is_bt else 12  # ~100 ms in BT (4 KB ring), ~300 ms in Wi-Fi (32 KB ring)
+        prefill_chunks = 12 if is_bt else 12  # ~480 ms in BT (64 KB PSRAM FIFO), ~300 ms in Wi-Fi (32 KB SRAM ring)
 
         # 1. Strict startup prefill (skip None reads cleanly while decoder/WASAPI spins up)
         filled = 0
@@ -1516,12 +1517,14 @@ class VideoStreamerApp(QMainWindow):
             # Closed-loop telemetry regulation keeps ring buffer rock-steady without bursts
             if self.transport.is_connected:
                 fill = self.transport.telemetry.audio_fill_pct
-                high_mark = 60 if is_bt else 65
+                high_mark = 68 if is_bt else 65
                 if fill > high_mark:
                     time.sleep(0.015)
                     t0 += 0.015
                     continue
-                if not is_bt and (time.perf_counter() - t0) > 1.0 and 0 <= fill < 20:
+                if is_bt and (time.perf_counter() - t0) > 1.0 and 0 <= fill < 25:
+                    t0 -= 0.010
+                elif not is_bt and (time.perf_counter() - t0) > 1.0 and 0 <= fill < 20:
                     t0 -= 0.008
 
             elapsed = time.perf_counter() - t0
@@ -1582,16 +1585,22 @@ class VideoStreamerApp(QMainWindow):
             scale_w=dw, scale_h=dh, aspect_mode=self.aspect_mode, audio_only=False,
         )
         # Start decoupled real-time audio pump so GPIO 25 DAC never starves!
-        if self.media.media_info.get("has_audio", False):
+        has_audio = self.media.media_info.get("has_audio", False)
+        is_bt = (self.transport_mode == MODE_BT)
+        if has_audio:
             self._audio_reset_ev.clear()
             self._audio_pump = threading.Thread(
                 target=self._audio_pump_loop, args=(False, sr, adpcm), daemon=True
             )
             self._audio_pump.start()
+            if is_bt:
+                # Let 480 ms ADPCM prefill hit the Receiver BEFORE the first keyframe!
+                time.sleep(0.28)
 
         frame_bytes = dw * dh * 3
         frame_dt = 1.0 / fps
-        next_t = time.perf_counter()
+        loop_t0 = time.perf_counter()
+        next_t = loop_t0
         prev_u8 = None
         prev_half = None
         fidx = 0
@@ -1618,6 +1627,14 @@ class VideoStreamerApp(QMainWindow):
                 self.media_ended.emit()
                 break
 
+            # BT audio-first gate: never starve the 16 kHz ADPCM stream for a video frame!
+            if is_bt and has_audio and self.transport.is_connected and (time.perf_counter() - loop_t0) > 0.5:
+                if self.transport.telemetry.audio_fill_pct < 28:
+                    time.sleep(0.04)
+                    self.current_pos += frame_dt
+                    next_t = time.perf_counter() + frame_dt
+                    continue
+
             gpu_dsp.resize(dw, dh)
             gpu_dsp.set_dsp_params(**self.dsp_params)
             packed_u8, preview_rgb = gpu_dsp.process_frame(raw_rgb, dw, dh)
@@ -1626,6 +1643,8 @@ class VideoStreamerApp(QMainWindow):
 
             if self.transport.is_connected:
                 self.transport.send_media_frame(v_pkt, None, raw_video_bytes=w * h, codec_name=codec)
+                if is_bt:
+                    time.sleep(0.015)  # Yield _tx_lock so audio pump sends immediately
 
             self._emit_preview(raw_rgb, preview_rgb, dw, dh)
             self.current_pos += frame_dt
@@ -1638,6 +1657,9 @@ class VideoStreamerApp(QMainWindow):
 
     def _loop_audio(self, gpu_dsp: GPUDspEngine, audio_dsp: AudioDspEngine, viz: AudioVisualizer):
         w, h = self.res_w, self.res_h
+        is_bt = (self.transport_mode == MODE_BT)
+        half_mode = is_bt and self.bt_half_res
+        vw, vh = (w // 2, h // 2) if half_mode else (w, h)
         fps = self.target_fps
         sr = self.audio_rate
         adpcm = self.use_adpcm
@@ -1657,9 +1679,12 @@ class VideoStreamerApp(QMainWindow):
             target=self._audio_pump_loop, args=(False, sr, adpcm, True), daemon=True
         )
         self._audio_pump.start()
+        if is_bt:
+            time.sleep(0.28)
 
         frame_dt = 1.0 / fps
-        next_t = time.perf_counter()
+        loop_t0 = time.perf_counter()
+        next_t = loop_t0
         prev_u8 = None
         prev_half = None
         fidx = 0
@@ -1678,19 +1703,33 @@ class VideoStreamerApp(QMainWindow):
                 next_t = time.perf_counter()
                 continue
 
+            if is_bt and self.transport.is_connected and (time.perf_counter() - loop_t0) > 0.5:
+                if self.transport.telemetry.audio_fill_pct < 28:
+                    time.sleep(0.04)
+                    self.current_pos += frame_dt
+                    next_t = time.perf_counter() + frame_dt
+                    continue
+
             proc_f32 = self._latest_viz_audio
             viz.style = self.viz_style
-            raw_rgb = viz.render(proc_f32, sr, self.current_pos, self.media_duration)
-            gpu_dsp.resize(w, h)
+            raw_rgb_full = viz.render(proc_f32, sr, self.current_pos, self.media_duration)
+            if half_mode:
+                from PIL import Image
+                raw_rgb = Image.frombytes("RGB", (w, h), raw_rgb_full).resize((vw, vh), Image.Resampling.BILINEAR).tobytes()
+            else:
+                raw_rgb = raw_rgb_full
+            gpu_dsp.resize(vw, vh)
             gpu_dsp.set_dsp_params(**self.dsp_params)
-            packed_u8, preview_rgb = gpu_dsp.process_frame(raw_rgb, w, h)
-            v_pkt, codec, prev_u8, prev_half = self._encode_video(packed_u8, prev_u8, prev_half, fidx)
+            packed_u8, preview_rgb = gpu_dsp.process_frame(raw_rgb, vw, vh)
+            v_pkt, codec, prev_u8, prev_half = self._encode_video(packed_u8, prev_u8, prev_half, fidx, already_half=half_mode)
             fidx += 1
 
             if self.transport.is_connected:
                 self.transport.send_media_frame(v_pkt, None, raw_video_bytes=w * h, codec_name=codec)
+                if is_bt:
+                    time.sleep(0.015)
 
-            self._emit_preview(raw_rgb, preview_rgb, w, h)
+            self._emit_preview(raw_rgb, preview_rgb, vw, vh)
             self.current_pos += frame_dt
             next_t += frame_dt
             sleep_s = next_t - time.perf_counter()
@@ -1702,20 +1741,27 @@ class VideoStreamerApp(QMainWindow):
     def _loop_desktop(self, gpu_dsp: GPUDspEngine, audio_dsp: AudioDspEngine):
         import mss
         w, h = self.res_w, self.res_h
+        is_bt = (self.transport_mode == MODE_BT)
+        half_mode = is_bt and self.bt_half_res
+        dw, dh = (w // 2, h // 2) if half_mode else (w, h)
         fps = self.target_fps
         sr = self.audio_rate
         adpcm = self.use_adpcm
+        has_audio = self.sys_audio_chk.isChecked()
         self.screen_cap.monitor_idx = int(self.mon_combo.currentData() or 1)
-        if self.sys_audio_chk.isChecked():
+        if has_audio:
             self.screen_cap.start_audio(sr)
             self._audio_reset_ev.clear()
             self._audio_pump = threading.Thread(
                 target=self._audio_pump_loop, args=(True, sr, adpcm), daemon=True
             )
             self._audio_pump.start()
+            if is_bt:
+                time.sleep(0.28)
 
         frame_dt = 1.0 / fps
-        next_t = time.perf_counter()
+        loop_t0 = time.perf_counter()
+        next_t = loop_t0
         prev_u8 = None
         prev_half = None
         fidx = 0
@@ -1727,15 +1773,23 @@ class VideoStreamerApp(QMainWindow):
                 if self._stop_ev.is_set():
                     break
 
-                raw_rgb, cw, ch = self.screen_cap.capture_with_sct(sct, w, h, self.aspect_mode)
+                if is_bt and has_audio and self.transport.is_connected and (time.perf_counter() - loop_t0) > 0.5:
+                    if self.transport.telemetry.audio_fill_pct < 28:
+                        time.sleep(0.04)
+                        next_t = time.perf_counter() + frame_dt
+                        continue
+
+                raw_rgb, cw, ch = self.screen_cap.capture_with_sct(sct, dw, dh, self.aspect_mode)
                 if raw_rgb:
-                    gpu_dsp.resize(w, h)
+                    gpu_dsp.resize(dw, dh)
                     gpu_dsp.set_dsp_params(**self.dsp_params)
                     packed_u8, preview_rgb = gpu_dsp.process_frame(raw_rgb, cw, ch)
-                    v_pkt, codec, prev_u8, prev_half = self._encode_video(packed_u8, prev_u8, prev_half, fidx)
+                    v_pkt, codec, prev_u8, prev_half = self._encode_video(packed_u8, prev_u8, prev_half, fidx, already_half=half_mode)
                     fidx += 1
                     if self.transport.is_connected:
                         self.transport.send_media_frame(v_pkt, None, raw_video_bytes=w * h, codec_name=codec)
+                        if is_bt:
+                            time.sleep(0.015)
                     self._emit_preview(raw_rgb, preview_rgb, cw, ch)
 
                 next_t += frame_dt

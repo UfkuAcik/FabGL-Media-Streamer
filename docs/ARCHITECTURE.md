@@ -6,7 +6,7 @@ This document details the binary wire protocol, ESP32 memory layout, GPU GLSL DS
 
 ## 1. Binary Wire Protocol (`FGL2`)
 
-Every control/video packet on both **Wi-Fi TCP (`:5555`)** and **Bluetooth Classic SPP (`FabGL-Streamer`)** starts with a fixed **14-byte little-endian packed header**. In Wi-Fi mode, audio packets travel over a dedicated **UDP port `:5557`** (unfragmented 25 ms datagrams) to eliminate TCP head-of-line blocking behind large video frames:
+Every control/video packet on both **Wi-Fi TCP (`:5555`)** and **Bluetooth Classic SPP (`FabGL-Receiver`)** starts with a fixed **14-byte little-endian packed header**. In Wi-Fi mode, audio packets travel over a dedicated **UDP port `:5557`** (unfragmented 25 ms datagrams) to eliminate TCP head-of-line blocking behind large video frames:
 
 ```c
 #pragma pack(push, 1)
@@ -43,7 +43,7 @@ struct PacketHeader {
 
 Broadcast `FGL_DISCOVER` to UDP port `5556`. In Wi-Fi mode the ESP32 replies with JSON:
 ```json
-{"name":"FabGL-Streamer","ip":"192.168.1.x","port":5555,"mac":"...","mode":"wifi","w":320,"h":240,"ver":"1.0"}
+{"name":"FabGL-Receiver","ip":"192.168.1.x","port":5555,"mac":"...","mode":"wifi","w":320,"h":240,"ver":"1.0"}
 ```
 
 ### USB Serial Control Interface (`115200 baud`)
@@ -81,7 +81,7 @@ The ESP32-D0WD-V3 has a strict `IRAM0` code ceiling and limited contiguous DMA-c
 | Mode | VGA Viewport | Audio Ring Buffer (Internal SRAM) | Free Internal SRAM (Standby) | Free PSRAM (Standby) |
 |---|---|---|---|---|
 | **Wi-Fi TCP + UDP `:5557` Audio** | `320×240` 64-color | `32 KB` (1,000 ms @ 32 kHz) | `~40 KB` | `3,797 KB` |
-| **Bluetooth Classic SPP** | `320×240` 64-color | `4 KB` (256 ms @ 16 kHz) | `14 KB` (`7–8 KB` streaming) | `3,660 KB` |
+| **Bluetooth Classic SPP** | `320×240` 64-color | `64 KB PSRAM → 4 KB SRAM` two-stage FIFO | `14–16 KB` | `3,660 KB` |
 
 ---
 

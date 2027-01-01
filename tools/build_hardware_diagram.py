@@ -263,7 +263,7 @@ def main():
             "title": "ESP32-WROVER-E Dual Wireless",
             "line1": "• Wi-Fi 2.4 GHz ONLY (802.11 b/g/n HT40)",
             "line2": "  TCP:5555 Video | UDP:5557 Audio | :5556",
-            "line3": "• Bluetooth Classic SPP (FabGL-Streamer)",
+            "line3": "• Bluetooth Classic SPP (FabGL-Receiver)",
             "line4": "  1.04 Mbps Zero-Drop · No Router Needed",
             "warn": "IMPORTANT: 5 GHz Wi-Fi is NOT supported",
             "anchor": (432, 464),

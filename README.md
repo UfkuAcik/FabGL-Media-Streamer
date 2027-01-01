@@ -104,9 +104,9 @@ Real telemetry collected on an **Olimex ESP32-SBC-FabGL Rev B** (`ESP32-D0WD-V3`
 - **Unified Single-Binary Wi-Fi + Bluetooth Classic SPP**: Custom zero-IRAM `StreamVGAController` dead-strips FabGL's 8.3 KB IRAM vector primitive engine so **both** wireless stacks coexist comfortably (`Flash 50.7%`, `Static RAM 19.2%`).
 - **Stutter-Free Dedicated UDP `:5557` Audio Task (Core 1)**: Audio packets arrive on an independent UDP socket (`25 ms` unfragmented datagrams) into a **`32 KB` internal SRAM ring buffer** (Wi-Fi mode), completely bypassing TCP video head-of-line blocking for **zero underruns**.
 - **Silent Auto-Sleep Audio DAC (`GPIO 25`)**: Smoothly ramps down to `0V` and disables `DAC_CHANNEL_1` after ~330 ms of silence or on `Stop`, eliminating idle RF dip noise in both **Bluetooth Classic SPP** and Wi-Fi modes.
-- **TV-Safe VESA `31.468 kHz / 60 Hz` VGA Modeline**: Custom `13.972 MHz` DoubleScan timing (`444` total clocks, `HFrontPorch=24`, `HSync=52`, `HBackPorch=48`) prevents left/right clipping on consumer TVs and enables persistent bidirectional horizontal centering via **`Locate "FabGL Screen"`** (`◀ 0 ▶`, step `-16..+8`).
+- **TV-Safe VESA `31.468 kHz / 60 Hz` VGA Modeline**: Custom `13.972 MHz` DoubleScan timing (`444` total clocks, `HFrontPorch=24`, `HSync=52`, `HBackPorch=48`) prevents left/right clipping on consumer TVs and defaults to **`Locate "FabGL Screen": -6`** (`-12 px` symmetric porches, persisted in ESP32 NVS & GUI).
 - **Full `320×240` VGA in Both Modes**: VGA DMA buffer is reserved *before* wireless initialization, keeping `~36 KB` free SRAM in Wi-Fi mode (with `32 KB` audio ring) and `14 KB` free SRAM in Bluetooth mode.
-- **Zero-Drop 128 KB PSRAM Bluetooth Ring Buffer**: Bypasses Arduino-ESP32's buggy 512-byte `_spp_rx_queue` via `SerialBT.onData()`, achieving **1.04 Mbps zero-corruption** BT Classic SPP streaming.
+- **Zero-Drop 128 KB PSRAM Bluetooth Ring + Two-Stage 64 KB PSRAM → 4 KB SRAM Audio FIFO**: Bypasses Arduino-ESP32's buggy 512-byte `_spp_rx_queue` via `SerialBT.onData()` and shields the BT DAC ring from video frame bursts with audio-first RFCOMM pacing.
 - **Internal SRAM TCP Bounce Buffer + HT40 Wi-Fi**: Avoids uncached PSRAM writes inside lwIP `recv()`, boosting TCP throughput by `+18%` (`2.79 → 3.28 Mbps`).
 - **40 MHz Hardware Timer 3 Audio DAC (`GPIO 25`)**: Sub-0.01% pitch accuracy (`0.000%` exact at `16 kHz` & `32 kHz`), 4-bit **IMA-ADPCM** decoder (4:1), hardware volume control, and click-free underrun ramping.
 - **Live Framebuffer Readback & Telemetry**: `PKT_CAPTURE_REQ` / USB `SNAP` read exact hardware RGB222 scanlines; `PKT_TELEMETRY` streams live FPS, audio buffer fill, SRAM/PSRAM, and Wi-Fi RSSI every 500 ms.
@@ -183,9 +183,9 @@ Simply double-click **`Launcher.bat`** on Windows:
 4. *(Optional)* Use **`Locate "FabGL Screen"`** (`◀ 0 ▶`) to fine-tune horizontal centering on your monitor/TV (saved automatically), and toggle **`📢 Buzzer Boost`** ON only when using the onboard buzzer (keep OFF for 3.5 mm headphones).
 
 ### Bluetooth Classic SPP Mode (Router-Free Wireless!)
-1. Click **`⇄ Mode Select`** (or press `F3` on a PS/2 keyboard) to reboot the ESP32 into **Bluetooth Classic SPP** mode (`FabGL-Streamer`).
+1. Click **`⇄ Mode Select`** (or press `F3` on a PS/2 keyboard) to reboot the ESP32 into **Bluetooth Classic SPP** mode (`FabGL-Receiver`).
 2. Switch the GUI toggle to **`🔵 Bluetooth`**.
-3. Select **`FabGL-Streamer`** (or its MAC/BT COM port), keep **`Smooth 160×120 (2×)`** + **`ADPCM 16 kHz`** selected for smooth real-time playback, and click **`Connect`** → **`▶ Play Stream`**.
+3. Select **`FabGL-Receiver`** (or its MAC/BT COM port), keep **`Smooth 160×120 (2×)`** + **`ADPCM 16 kHz`** selected for smooth real-time playback, and click **`Connect`** → **`▶ Play Stream`**.
 
 *(The board also accepts `MODE WIFI`, `MODE BT`, `INFO`, `SET_WIFI`, `SHIFT <ox> <oy>`, `TEST_TONE`, `SNAP`, and `REBOOT` over 115200-baud USB serial.)*
 
